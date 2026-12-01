@@ -157,7 +157,7 @@ def temporal_wearer(M, anchors):
 def clip_masks(p, cd, wd):
     cap = cv2.VideoCapture(str(cd / "clip.mp4"))
     shutil.rmtree(wd, ignore_errors=True)
-    wd.mkdir(parents=True)
+    wd.mkdir(parents=True, exist_ok=True)
     n = 0
     while True:
         ok, im = cap.read()
@@ -171,7 +171,7 @@ def clip_masks(p, cd, wd):
     M = np.zeros((n, 2, H, W), bool)
     log, anchors = dict(tried=0, accepted=0, rejected=0), {}
     if not cand:
-        shutil.rmtree(wd)
+        shutil.rmtree(wd, ignore_errors=True)                                    # NFS: a still-open file leaves .nfs*; harmless
         return M, log
     st = p.init_state(video_path=str(wd))
     k0 = None
@@ -189,7 +189,7 @@ def clip_masks(p, cd, wd):
         break
     if k0 is None:
         p.reset_state(st)
-        shutil.rmtree(wd)
+        shutil.rmtree(wd, ignore_errors=True)                                    # NFS: a still-open file leaves .nfs*; harmless
         return M, log
     for d in (1, -1):
         last = k0
@@ -225,7 +225,7 @@ def clip_masks(p, cd, wd):
             last = f
             log["accepted"] += 1
     p.reset_state(st)
-    shutil.rmtree(wd)
+    shutil.rmtree(wd, ignore_errors=True)                                    # NFS: a still-open file leaves .nfs*; harmless
     return temporal_wearer(M, anchors), log
 
 
