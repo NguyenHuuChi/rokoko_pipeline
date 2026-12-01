@@ -111,12 +111,31 @@ def build_and_clean_mocap(stamp: str, raw_csv: Path, sync_csv: Path, work_dir: P
     return pd.read_csv(clean_csv, low_memory=False), stats
 
 
-def extract_hand_3d(df: pd.DataFrame, side: str) -> np.ndarray:
-    """Return (T, 21, 3) right-handed Rokoko world coordinates (metres) in HAND_JOINTS order."""
-    cols = [f"{side}{j}_pos_{a}" for j in HAND_JOINTS for a in "xyz"]
-    arr = df[cols].to_numpy(dtype=np.float32).reshape(len(df), len(HAND_JOINTS), 3)
-    # Mirror Z (or M = diag(1, 1, -1) as in hand_fit/common.py) to convert left-handed Rokoko CSV -> right-handed
+BODY_23_JOINTS = [
+    "hip", "spine", "chest", "neck", "head",
+    "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand",
+    "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+    "leftUpLeg", "leftLeg", "leftFoot", "leftToe", "leftToeEnd",
+    "rightUpLeg", "rightLeg", "rightFoot", "rightToe", "rightToeEnd",
+]
+
+
+def has_finger_joints(df: pd.DataFrame) -> bool:
+    return "leftThumbTip_pos_x" in df.columns and "rightThumbTip_pos_x" in df.columns
+
+
+def extract_joint_group_3d(df: pd.DataFrame, joints: list[str]) -> np.ndarray:
+    """Return (T, J, 3) right-handed Rokoko world coordinates (metres)."""
+    cols = [f"{j}_pos_{a}" for j in joints for a in "xyz"]
+    arr = df[cols].to_numpy(dtype=np.float32).reshape(len(df), len(joints), 3)
     return (arr @ M.T).astype(np.float32)
+
+
+def extract_hand_3d(df: pd.DataFrame, side: str) -> np.ndarray | None:
+    """Return (T, 21, 3) right-handed Rokoko hand coordinates if Smartgloves present, else None."""
+    if not has_finger_joints(df):
+        return None
+    return extract_joint_group_3d(df, [f"{side}{j}" for j in HAND_JOINTS])
 
 
 def validate_clip_gt(
@@ -136,22 +155,38 @@ def validate_clip_gt(
     seg_arr = sub["segment"].to_numpy(dtype=np.int32)
     repaired_frames = int((sub["repaired"].to_numpy(dtype=np.int32) > 0).sum())
 
-    left_3d = extract_hand_3d(sub, "left")
-    right_3d = extract_hand_3d(sub, "right")
-    nan_l = not np.isfinite(left_3d).all()
-    nan_r = not np.isfinite(right_3d).all()
-    if nan_l or nan_r:
-        return False, "nan_hand_joints", {
+    body_joints = [j for j in BODY_23_JOINTS if f"{j}_pos_x" in sub.columns]
+    body_3d = extract_joint_group_3d(sub, body_joints)
+    if not np.isfinite(body_3d).all():
+        return False, "nan_body_joints", {
             "valid_ratio": valid_ratio, "repaired_frames": repaired_frames,
         }, sub
 
-    # Check if hands are completely frozen/collapsed (bone length wrist -> middle tip < 0.05m)
-    l_span = float(np.linalg.norm(left_3d[:, 12] - left_3d[:, 0], axis=-1).median()) if hasattr(np, "median") else float(np.median(np.linalg.norm(left_3d[:, 12] - left_3d[:, 0], axis=-1)))
-    r_span = float(np.median(np.linalg.norm(right_3d[:, 12] - right_3d[:, 0], axis=-1)))
-    if l_span < 0.05 or r_span < 0.05:
-        return False, "collapsed_hand_skeleton", {
-            "valid_ratio": valid_ratio, "l_span": l_span, "r_span": r_span,
+    # Check forearm bone length (LowerArm -> Hand) is plausible (>= 0.15 m)
+    l_forearm = float(np.median(np.linalg.norm(
+        extract_joint_group_3d(sub, ["leftHand"])[:, 0] - extract_joint_group_3d(sub, ["leftLowerArm"])[:, 0], axis=-1
+    )))
+    r_forearm = float(np.median(np.linalg.norm(
+        extract_joint_group_3d(sub, ["rightHand"])[:, 0] - extract_joint_group_3d(sub, ["rightLowerArm"])[:, 0], axis=-1
+    )))
+    if l_forearm < 0.15 or r_forearm < 0.15:
+        return False, "collapsed_arm_skeleton", {
+            "valid_ratio": valid_ratio, "l_forearm_m": l_forearm, "r_forearm_m": r_forearm,
         }, sub
+
+    left_3d = extract_hand_3d(sub, "left")
+    right_3d = extract_hand_3d(sub, "right")
+    if left_3d is not None and right_3d is not None:
+        if not (np.isfinite(left_3d).all() and np.isfinite(right_3d).all()):
+            return False, "nan_hand_joints", {
+                "valid_ratio": valid_ratio, "repaired_frames": repaired_frames,
+            }, sub
+        l_span = float(np.median(np.linalg.norm(left_3d[:, 12] - left_3d[:, 0], axis=-1)))
+        r_span = float(np.median(np.linalg.norm(right_3d[:, 12] - right_3d[:, 0], axis=-1)))
+        if l_span < 0.05 or r_span < 0.05:
+            return False, "collapsed_hand_skeleton", {
+                "valid_ratio": valid_ratio, "l_span": l_span, "r_span": r_span,
+            }, sub
 
     if valid_ratio < min_valid_ratio:
         reason = "rokoko_drift_or_freeze_invalid"
@@ -392,18 +427,29 @@ def main():
             clip_mp4 = clip_dir / "clip.mp4"
             cut_jobs.append((mp4, t0, t1, clip_mp4, use_nvenc))
 
+            body_joints = [j for j in BODY_23_JOINTS if f"{j}_pos_x" in sub_df.columns]
+            body_3d = extract_joint_group_3d(sub_df, body_joints)
+            left_wrist_3d = extract_joint_group_3d(sub_df, ["leftHand"])[:, 0]
+            right_wrist_3d = extract_joint_group_3d(sub_df, ["rightHand"])[:, 0]
+            gt_payload = {
+                "frame": sub_df["frame"].to_numpy(dtype=np.int32),
+                "video_time": sub_df["video_time"].to_numpy(dtype=np.float64),
+                "valid": sub_df["valid"].to_numpy(dtype=np.uint8),
+                "segment": sub_df["segment"].to_numpy(dtype=np.int32),
+                "body_joints_3d": body_3d,
+                "body_joint_names": np.array(body_joints),
+                "left_wrist_3d": left_wrist_3d,
+                "right_wrist_3d": right_wrist_3d,
+                "has_finger_gt": np.array(False),
+            }
             left_3d = extract_hand_3d(sub_df, "left")
             right_3d = extract_hand_3d(sub_df, "right")
-            np.savez_compressed(
-                clip_dir / "rokoko_gt.npz",
-                frame=sub_df["frame"].to_numpy(dtype=np.int32),
-                video_time=sub_df["video_time"].to_numpy(dtype=np.float64),
-                valid=sub_df["valid"].to_numpy(dtype=np.uint8),
-                segment=sub_df["segment"].to_numpy(dtype=np.int32),
-                left_hand_3d=left_3d,
-                right_hand_3d=right_3d,
-                joint_names=np.array(HAND_JOINTS),
-            )
+            if left_3d is not None and right_3d is not None:
+                gt_payload["left_hand_3d"] = left_3d
+                gt_payload["right_hand_3d"] = right_3d
+                gt_payload["joint_names"] = np.array(HAND_JOINTS)
+                gt_payload["has_finger_gt"] = np.array(True)
+            np.savez_compressed(clip_dir / "rokoko_gt.npz", **gt_payload)
             kept_meta.append((clip_id, clip_dir, clip_mp4))
 
     print(f"\n[cut_clips] Cutting {len(cut_jobs)} valid clips (rejected {len(qc_rows) - len(cut_jobs)} / {len(qc_rows)})...", flush=True)
