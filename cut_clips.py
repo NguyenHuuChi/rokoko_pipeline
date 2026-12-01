@@ -1,3 +1,5 @@
+# run python cut_42_clips.py /path/to/rokoko_raw_samples /path/to/out_clips --evenly-per-rec 6 --workers 4
+
 """Cut 42 evenly spaced 240-frame clips (6 per video) from rokoko_raw_samples."""
 import argparse
 import csv
