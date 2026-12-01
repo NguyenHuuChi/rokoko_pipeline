@@ -193,6 +193,38 @@ def cut_one_clip(args):
     tmp.replace(dst)
 
 
+def _get_mediapipe_detector():
+    import mediapipe as mp
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "hands"):
+        hands = mp.solutions.hands.Hands(
+            static_image_mode=False,
+            max_num_hands=2,
+            min_detection_confidence=0.4,
+            min_tracking_confidence=0.4,
+        )
+        return ("solutions", hands, mp)
+
+    import urllib.request
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+
+    model_path = Path.home() / ".cache" / "mediapipe" / "hand_landmarker.task"
+    if not model_path.is_file() or model_path.stat().st_size < 100000:
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        url = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+        urllib.request.urlretrieve(url, model_path)
+
+    opts = mp_vision.HandLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+        running_mode=mp_vision.RunningMode.IMAGE,
+        num_hands=2,
+        min_hand_detection_confidence=0.4,
+        min_hand_presence_confidence=0.4,
+    )
+    landmarker = mp_vision.HandLandmarker.create_from_options(opts)
+    return ("tasks", landmarker, mp)
+
+
 def detect_hands_and_crop(
     clip_mp4: Path,
     clip_dir: Path,
@@ -201,7 +233,7 @@ def detect_hands_and_crop(
 ) -> dict:
     """Detect L/R hand tight bboxes (margin=0) on CPU via MediaPipe Hands and save boxes.npz + optional crops."""
     try:
-        import mediapipe as mp
+        mode, detector, mp = _get_mediapipe_detector()
     except ImportError:
         return {"detected_frames_L": 0, "detected_frames_R": 0, "skipped_reason": "mediapipe_not_installed"}
 
@@ -222,29 +254,30 @@ def detect_hands_and_crop(
     detected = np.zeros((n, 2), dtype=bool)
     score = np.zeros((n, 2), dtype=np.float32)
 
-    mp_hands = mp.solutions.hands
-    with mp_hands.Hands(
-        static_image_mode=False,
-        max_num_hands=2,
-        min_detection_confidence=0.4,
-        min_tracking_confidence=0.4,
-    ) as hands:
+    try:
         for fi, bgr in enumerate(frames_bgr):
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            res = hands.process(rgb)
-            if not res.multi_hand_landmarks or not res.multi_handedness:
-                continue
-            for lm, hd in zip(res.multi_hand_landmarks, res.multi_handedness):
-                cls = hd.classification[0]
-                # MediaPipe assumes mirrored selfie input; for rear/egocentric camera,
-                # label "Left" corresponds to right hand in image coordinates unless flipped.
-                # Keep raw MediaPipe handedness mapping: "Left" -> 0, "Right" -> 1 (verified at Gate 1).
-                side_idx = 1 if cls.label.lower() == "right" else 0
-                conf = float(cls.score)
+            items = []
+            if mode == "solutions":
+                res = detector.process(rgb)
+                if res.multi_hand_landmarks and res.multi_handedness:
+                    for lm, hd in zip(res.multi_hand_landmarks, res.multi_handedness):
+                        cls = hd.classification[0]
+                        items.append((lm.landmark, cls.label, float(cls.score)))
+            else:
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = detector.detect(mp_img)
+                if res.hand_landmarks and res.handedness:
+                    for lm, hd in zip(res.hand_landmarks, res.handedness):
+                        cls = hd[0]
+                        items.append((lm, cls.category_name, float(cls.score)))
+
+            for lm_list, label, conf in items:
+                side_idx = 1 if label.lower() == "right" else 0
                 if conf <= score[fi, side_idx]:
                     continue
-                xs = [p.x * w for p in lm.landmark]
-                ys = [p.y * h for p in lm.landmark]
+                xs = [p.x * w for p in lm_list]
+                ys = [p.y * h for p in lm_list]
                 x1 = float(np.clip(min(xs), 0.0, w - 1))
                 y1 = float(np.clip(min(ys), 0.0, h - 1))
                 x2 = float(np.clip(max(xs), 0.0, w - 1))
@@ -256,7 +289,6 @@ def detect_hands_and_crop(
                 score[fi, side_idx] = conf
 
                 if crops_dir is not None:
-                    # Save square-padded 256x256 crop preview (rescale=2.0) for visual inspection
                     cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
                     side_len = max(x2 - x1, y2 - y1) * 2.0
                     rx1 = max(0, int(round(cx - side_len / 2)))
@@ -270,6 +302,8 @@ def detect_hands_and_crop(
                         out_crop = crops_dir / f"f{fi:04d}_{tag}.jpg"
                         out_crop.parent.mkdir(parents=True, exist_ok=True)
                         cv2.imwrite(str(out_crop), crop_resized, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    finally:
+        detector.close()
 
     np.savez_compressed(
         clip_dir / "boxes.npz",
