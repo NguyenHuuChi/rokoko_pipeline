@@ -30,7 +30,7 @@ import pandas as pd
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from arm2d_fit import Proj, wrists                                    # noqa: E402
+from arm2d_fit import Proj, side_regions, wrists                      # noqa: E402
 from clean_mocap import FINGER, depth_of, odd, parent_of                    # noqa: E402
 from scipy.signal import savgol_filter                                      # noqa: E402
 from handseg_pilot import FF                                                # noqa: E402
@@ -105,7 +105,9 @@ def main():
         name = f"{sd.name[8:23]}_{f0}"
         fit, z = np.load(out / f"{name}.npz"), np.load(sd / "camera/rokoko_cam.npz")
         n = len(fit["seg_leftHand"])
-        w, conf, _, _ = wrists(cd, n, src)
+        Pz = Proj(z)
+        elb = np.stack([Pz(torch.tensor(z[f"{s}LowerArm"][f0:f0 + n].astype(float))).cpu().numpy() for s in ("left", "right")], 1)
+        w, conf, _, _ = wrists(cd, n, src, side_regions(cd, n, elb))     # wrists on the wrong arm dropped (as arm2d_fit.py)
         keep, bad, mis, both = keep_mask(fit, z, w, conf)
         valid = pd.read_csv(next(sd.glob("*_perframe_clean.csv")), usecols=["valid"], skiprows=range(1, f0 + 1), nrows=n)["valid"]
         keep &= valid.to_numpy() == 1
@@ -129,6 +131,8 @@ def main():
                          bad_frames=int(bad.sum()), invalid=int((valid != 1).sum()), dropped=int((~keep).sum()), dropped_pct=round(100 * (~keep).mean(), 1),
                          mismatch_med_px=round(float(np.median(mis[both])), 1) if both.any() else np.nan, **sm))
         print(rows[-1], flush=True)
+        if not (out / f"{name}.mp4").exists():                                  # fit video only with arm2d_fit.py --debug
+            continue
         cap = cv2.VideoCapture(str(out / f"{name}.mp4"))
         Wv, Hv = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         enc = subprocess.Popen([FF, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{Wv}x{Hv}", "-r", "30", "-i", "-",

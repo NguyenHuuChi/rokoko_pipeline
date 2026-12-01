@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Rokoko arms bent onto the 2D evidence, Rokoko kept as reference.  Two steps: the phone first, then the arms.
 Pipeline version: session2 (two steps) + a small clavicle offset in the arm step + hold of the last detected offsets.
+Left / right arm regions (arm_regions.py: each arm enters through the image border, the left entry is the left arm, mask
+pixels go to the nearer entry along the mask):
+  (r1) only where BOTH arm regions exist (two separate border entries: the split is trustworthy), a WiLoR wrist is dropped
+       unless it is nearer to ITS OWN side's region than to the other side's and <= REG_PX from it (a glove past the sleeve
+       may be outside the mask); one entry / one arm missing: no evidence, the wrist is kept (final_code); dropped = not seen,
+       so that side HOLDS its last offsets instead of following the other hand
+  (r2) arm step: each arm's samples (shoulder -> elbow -> wrist -> palm) inside its own side's region (SEG_W_ARM), on the
+       frames where that side has a wrist and both regions exist (held frames copy their offsets, as before)
 
     python arm2d_fit.py CLIP_DIR [CLIP_DIR ...] --out OUT [--wrist wilor|hand5]          (~/envs/handseg, CPU)
 
@@ -32,7 +40,10 @@ Residuals (robust soft-L1):
   prior   offsets / SIG_SHP, SIG_ELP; camera / SIG_R, SIG_T;  smooth: frame-to-frame change of every offset
 Variants: noseg = the camera stage's camera, arms from the detections only; seg = phone step + arms with detections, seg and reach.
 Holdout (seg worth check): wrist detections in every third 20-frame block hidden, error there.
-Writes OUT/<clip>.mp4 (raw Rokoko | noseg | seg), OUT/<clip>.npz (fitted joints), OUT/summary.csv.
+The clips of a session are fitted --chunk at a time in one optimisation (fit() cid: same result as one by one, less
+overhead); noseg and holdout are check fits, only with --debug.
+Writes OUT/<clip>.npz (fitted joints: seg_*, with --debug also noseg_*), OUT/summary.csv, with --debug OUT/<clip>.mp4
+(raw Rokoko | noseg | seg).
 """
 import argparse
 import subprocess
@@ -47,6 +58,7 @@ from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from handseg_pilot import FF                                                    # noqa: E402
+from arm_regions import regions, up                                             # noqa: E402
 
 TORSO = ["hip", "spine", "chest", "neck", "head"]                                # drawing chains
 ARM = ["neck", "{s}Shoulder", "{s}UpperArm", "{s}LowerArm", "{s}Hand"]
@@ -68,6 +80,38 @@ SIG_COV, BLOB_MIN, BLOB_PTS, COV_OK = 15.0, 150, 64, 30.0
 SEG_W_ARM = 5.0
 ARM_T, SEG_W, SIG_SEG = np.r_[np.linspace(0.3, 1, 4), 1 + np.linspace(0.25, 1, 4)], 20.0, 5.0   # samples shoulder -> elbow (0-1) -> wrist (1-2)
 SIDES = ("left", "right")
+REG_PX = 100.0                                       # a wrist at most this far from its own side's region (and nearer to it)
+HAND_BONES = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (0, 9), (9, 10), (10, 11), (11, 12),
+              (0, 13), (13, 14), (14, 15), (15, 16), (0, 17), (17, 18), (18, 19), (19, 20)]
+
+
+def side_regions(cd, n, elbows):
+    """Per frame left / right arm regions of masks.npz (wearer | hand), 1/4 res -> (n, h, w) int8 -1 / 0 / 1."""
+    z = np.load(cd / "masks.npz")
+    wm, hm = z["wearer"][:n], z["hand"][:n]
+    return np.stack([up(regions(wm[f] | hm[f], elbows[f])[0], wm.shape[1:]) for f in range(len(wm))])
+
+
+def own_side(V, R):
+    """(n, 2) False = wrist V[f, s] on the wrong arm: both regions exist and it is not (nearer to side s's region than to the
+    other's, and within REG_PX of it).  True otherwise (also when there is no wrist)."""
+    out = np.ones(V.shape[:2], bool)
+    for f in range(len(R)):
+        if not ((R[f] == 0).any() and (R[f] == 1).any()):
+            continue
+        d = []
+        for s in range(2):
+            m = R[f] == s
+            d.append(cv2.distanceTransform((~m).astype(np.uint8), cv2.DIST_L2, 3) * 4 if m.any() else None)
+        for s in range(2):
+            if not np.isfinite(V[f, s]).all():
+                continue
+            u, v = (V[f, s] / 4).astype(int)
+            if not (0 <= u < d[s].shape[1] and 0 <= v < d[s].shape[0]):
+                continue
+            own, other = d[s][v, u], d[1 - s][v, u]
+            out[f, s] = own <= REG_PX and own < other
+    return out
 torch.set_default_dtype(torch.float64)
 torch.set_default_device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -107,13 +151,16 @@ def observations(cd, n):
     return w, conf, e, sh
 
 
-def wrists(cd, n, src):
-    """observations() with the wrist target of --wrist (the elbow gate follows: hidden = no wrist of that source)."""
+def wrists(cd, n, src, R=None):
+    """observations() with the wrist target of --wrist (the elbow gate follows: hidden = no wrist of that source).
+    R (n, h, w) side regions: WiLoR wrists not on their own side's region dropped (r1)."""
     w, conf, e, sh = observations(cd, n)
     if src == "hand5":
         return w, conf, e, sh
     V, k = np.full((n, 2, 2), np.nan), np.load(cd / "wilor_wrists.npz")["wrist"][:n]
     V[:len(k)] = k
+    if R is not None:
+        V[~own_side(V, R)] = np.nan
     conf = conf & (np.linalg.norm(V - w, axis=-1) < RTM_AGREE)
     r = np.load(cd / "rtm_body.npz")
     kp, cf, keep = np.full((n, 17, 2), np.nan), np.zeros((n, 17)), r["frame"] < n
@@ -159,31 +206,45 @@ def shoulder_cap(det, hi=SH_DET, lo=SH_NODET):
     return cap
 
 
-def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, blobs=None, iters=1500, agree=None):
+def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, blobs=None, iters=1500, agree=None, side_dt=None,
+        cid=None):
     """mode "cam": phone correction only (arms raw), from seg / reach; mode "arm": arm offsets on the fixed camera cam
     ((C, c) tensors, None = the camera stage's).  J: joint -> (n, 3) tensor; seg_dt (n, h, w) distance outside the arm mask (px);
-    blobs from hand_blobs; rep: frames used (scale step) or None (all)."""
+    blobs from hand_blobs; rep: frames used (scale step) or None (all).
+    cid (n,): clip of each frame when several clips (frames of a clip contiguous and in order) are fitted at once: every term
+    is per clip (smoothness never across two clips; hold / caps per clip; without lengths one length pair per clip, "len"
+    (n_clips, 2)), and Adam is element-wise, so a clip's result does not depend on the other clips (same as fitted alone);
+    one optimisation for many clips only saves the per-step overhead."""
     n = len(w)
+    cid = np.zeros(n, int) if cid is None else np.asarray(cid)
+    seg = [np.flatnonzero(cid == k) for k in range(int(cid.max()) + 1)]
+    ci, cont = torch.tensor(cid), torch.tensor(cid[1:] == cid[:-1]).double()     # cont (n - 1,): neighbours in one clip
     K, S, E, W = ({s: J[f"{s}{j}"] for s in SIDES} for j in ("Shoulder", "UpperArm", "LowerArm", "Hand"))
     th = {k: torch.zeros(sz, requires_grad=True) for k, sz in
-          (("q", (n, 2, 3)), ("k", (n, 2, 3)), ("d", (n, 2)), ("r", (n, 3)), ("t", (n, 3)), ("len", (2,)))}
+          (("q", (n, 2, 3)), ("k", (n, 2, 3)), ("d", (n, 2)), ("r", (n, 3)), ("t", (n, 3)), ("len", (len(seg), 2)))}
     free = ["r", "t"] if mode == "cam" else ["q", "k", "d"] + (["len"] if lengths is None else [])
     lo, hi = torch.tensor([TOT_RANGE[0], RATIO_RANGE[0]]), torch.tensor([TOT_RANGE[1], RATIO_RANGE[1]])
-    ru, rf = (torch.median(torch.cat([(X[s] - Y[s]).norm(dim=-1) for s in SIDES])) for X, Y in ((E, S), (W, E)))
-    prior = torch.minimum(torch.maximum(torch.stack([ru + rf, ru / rf]), lo + 1e-3), hi - 1e-3)   # Rokoko's, clipped
+    ix = [torch.tensor(x) for x in seg]
+    ru, rf = (torch.stack([torch.median(torch.cat([(X[s][k] - Y[s][k]).norm(dim=-1) for s in SIDES])) for k in ix])
+              for X, Y in ((E, S), (W, E)))                                     # (n_clips,)
+    prior = torch.minimum(torch.maximum(torch.stack([ru + rf, ru / rf], 1), lo + 1e-3), hi - 1e-3)   # Rokoko's, clipped
     l0 = torch.logit((prior - lo) / (hi - lo))                                  # raw 0 = prior
     W_, C_, E_ = (torch.tensor(np.nan_to_num(x)) for x in (w, conf, e))
     hw, he = (torch.tensor(np.isfinite(x).all(-1)) for x in (w, e))
     use = torch.ones(n, dtype=torch.bool) if rep is None else torch.tensor(rep)
-    shcap = shoulder_cap(np.isfinite(w).all(-1))
+    det = np.isfinite(w).all(-1)
+    shcap = np.concatenate([shoulder_cap(det[x]) for x in seg])
     if agree is not None:                                                       # hand5 + SAM agree: high confidence
-        shcap = np.where(agree & np.isfinite(w).all(-1), SH_HI, shcap)
+        shcap = np.where(agree & det, SH_HI, shcap)
     shcap = torch.tensor(shcap)[..., None]                                      # (n, 2, 1)
-    clcap = torch.tensor(shoulder_cap(np.isfinite(w).all(-1), CL_DET, CL_NODET))[..., None]
-    src = torch.tensor(held(np.isfinite(w).all(-1)))                            # (n, 2) frame whose offsets each frame uses
+    clcap = torch.tensor(np.concatenate([shoulder_cap(det[x], CL_DET, CL_NODET) for x in seg]))[..., None]
+    src = torch.tensor(np.concatenate([held(det[x]) + x[0] for x in seg]))      # (n, 2) frame whose offsets each frame uses
     if seg_dt is not None:
         dt = torch.tensor(seg_dt)[:, None]                                      # (n, 1, h, w)
         has_mask = torch.tensor((seg_dt == 0).any((1, 2)))
+    if side_dt is not None:                                                     # (r2) per side region, (n, 2, h, w)
+        sdt = torch.tensor(side_dt[0], dtype=torch.float32)
+        has_side = torch.tensor(side_dt[1])
     soft = lambda x: 2 * ((1 + x ** 2).sqrt() - 1)
     opt = torch.optim.Adam([th[k] for k in free], lr=0.02)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, iters)
@@ -194,8 +255,10 @@ def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, b
         if mode == "arm":                                                       # hidden hand: hold the last detected offsets
             q, kc = (torch.stack([X[src[:, i], i] for i in range(2)], 1) for X in (q, kc))
             d = torch.stack([d[src[:, i], i] for i in range(2)], 1)
-        tr = lo + (hi - lo) * torch.sigmoid(l0 + th["len"])                     # (total, ratio)
-        L = torch.stack([tr[0] * tr[1] / (1 + tr[1]), tr[0] / (1 + tr[1])]) if lengths is None else lengths   # (U, F) m
+        tr = lo + (hi - lo) * torch.sigmoid(l0 + th["len"])                     # (n_clips, 2) total, ratio
+        L = torch.stack([tr[:, 0] * tr[:, 1] / (1 + tr[:, 1]), tr[:, 0] / (1 + tr[:, 1])], 1) if lengths is None \
+            else lengths.expand(len(seg), 2)                                    # (n_clips, 2) U, F m
+        Lf = L[ci]                                                              # (n, 2)
         if mode == "cam":
             C, c = rod(capped(th["r"] * SIG_R, R_MAX)), capped(th["t"] * SIG_T, T_MAX)
         else:
@@ -212,8 +275,8 @@ def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, b
             if mode == "cam":                                                   # phone step: Rokoko's own arm
                 e2, l2 = S[s] + u, l
             else:
-                e2 = s2 + L[0] * (Rq @ un[..., None])[..., 0]
-                l2 = L[1] * (Rq @ rod(ax * d[:, i:i + 1]) @ ln[..., None])[..., 0]
+                e2 = s2 + Lf[:, :1] * (Rq @ un[..., None])[..., 0]
+                l2 = Lf[:, 1:] * (Rq @ rod(ax * d[:, i:i + 1]) @ ln[..., None])[..., 0]
             w2 = e2 + l2
             for nm, X in (("S", s2), ("E", e2), ("W", w2), ("P", w2 + PALM * l2 / l2.norm(dim=-1, keepdim=True))):
                 out[nm, i] = (C @ X[..., None])[..., 0] + c
@@ -236,19 +299,28 @@ def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, b
                 per = (soft(dd / SIG_SEG) * inside).sum(1) / inside.sum(1).clamp_min(1)
                 if mode == "cam":                                               # arm step: offsets come from detections
                     loss = loss + (per * SEG_W * (has_mask & use)).sum()
+            if mode == "arm" and side_dt is not None:                           # (r2) arm inside its own side's region
+                pp = torch.cat([arm_samples(ps, pe, pw), P(out["P", i])[:, None]], 1)
+                g = torch.stack([pp[..., 0] / (sdt.shape[-1] * 4) * 2 - 1, pp[..., 1] / (sdt.shape[-2] * 4) * 2 - 1], -1)
+                inside = (g.abs() < 1).all(-1)
+                dd = torch.nn.functional.grid_sample(sdt[:, i:i + 1], g[:, None].float(), align_corners=False, padding_mode="border")[:, 0, 0].double()
+                per = (soft(dd / SIG_SEG) * inside).sum(1) / inside.sum(1).clamp_min(1)
+                loss = loss + (per * SEG_W_ARM * (has_side[:, i] & hw[:, i] & use)).sum()
         if blobs is not None:                                                   # arm step: only where both hands are seen
             fw = use if mode == "cam" else use & hw.all(1)
             loss = loss + (soft(reach(blobs, [P(out[j, i]) for j in ("W", "P") for i in range(2)]) / SIG_COV) * blobs[1] * fw[:, None]).sum()
         if mode == "cam":
             loss = loss + (th["r"] ** 2).sum() / 2 + (th["t"] ** 2).sum() / 2
-            loss = loss + ((th["r"][1:] - th["r"][:-1]) ** 2).sum() * (SIG_R / SIG_DR) ** 2 + ((th["t"][1:] - th["t"][:-1]) ** 2).sum() * (SIG_T / SIG_DT) ** 2
+            loss = loss + (((th["r"][1:] - th["r"][:-1]) ** 2).sum(1) * cont).sum() * (SIG_R / SIG_DR) ** 2 \
+                + (((th["t"][1:] - th["t"][:-1]) ** 2).sum(1) * cont).sum() * (SIG_T / SIG_DT) ** 2
         else:
             pw_ = hw[..., None].double()                                        # prior only where the hand is seen:
             loss = loss + (q ** 2 * pw_).sum() / SIG_SHP ** 2 / 2 + (d ** 2 * pw_[..., 0]).sum() / SIG_ELP ** 2 / 2   # hidden = hold
-            loss = loss + (kc ** 2 * pw_).sum() / SIG_CLP ** 2 / 2 + ((kc[1:] - kc[:-1]) ** 2).sum() / SIG_DSH ** 2
-            loss = loss + ((q[1:] - q[:-1]) ** 2).sum() / SIG_DSH ** 2 + ((d[1:] - d[:-1]) ** 2).sum() / SIG_DEL ** 2
+            loss = loss + (kc ** 2 * pw_).sum() / SIG_CLP ** 2 / 2 + (((kc[1:] - kc[:-1]) ** 2).sum((1, 2)) * cont).sum() / SIG_DSH ** 2
+            loss = loss + (((q[1:] - q[:-1]) ** 2).sum((1, 2)) * cont).sum() / SIG_DSH ** 2 \
+                + (((d[1:] - d[:-1]) ** 2).sum(1) * cont).sum() / SIG_DEL ** 2
             if lengths is None:
-                loss = loss + (((torch.stack([L[0] + L[1], L[0] / L[1]]) - prior) / torch.tensor([SIG_TOT, SIG_RATIO])) ** 2).sum() / 2
+                loss = loss + (((torch.stack([L[:, 0] + L[:, 1], L[:, 0] / L[:, 1]], 1) - prior) / torch.tensor([SIG_TOT, SIG_RATIO])) ** 2).sum() / 2
         opt.zero_grad()
         loss.backward()
         opt.step()
@@ -259,9 +331,18 @@ def fit(J, P, w, conf, e, mode, rep=None, lengths=None, cam=None, seg_dt=None, b
                 C=C.cpu().numpy(), c=c.cpu().numpy())
 
 
+_ARM_T = {}
+
+
+def _arm_t(dev):
+    if dev not in _ARM_T:
+        _ARM_T[dev] = torch.tensor(ARM_T, device=dev)
+    return _ARM_T[dev]
+
+
 def arm_samples(ps, pe, pw):
     """Points along the projected shoulder -> elbow -> wrist, (n, len(ARM_T), 2); works on tensors and arrays."""
-    t = torch.tensor(ARM_T)[None, :, None] if torch.is_tensor(ps) else ARM_T[None, :, None]
+    t = _arm_t(ps.device)[None, :, None] if torch.is_tensor(ps) else ARM_T[None, :, None]
     a, b = ps[:, None] + (pe - ps)[:, None] * t.clip(0, 1), pe[:, None] + (pw - pe)[:, None] * (t - 1).clip(0, 1)
     return a * (t <= 1) + b * (t > 1)
 
@@ -361,99 +442,175 @@ def skeleton(z, J, f, Pnp, res=None):
     return {j: Pnp(X) for j, X in out.items()}, out
 
 
+def prepare(cd, wrist, zs):
+    """Per clip inputs that are small enough to keep for a whole session (the distance maps are made per chunk: maps())."""
+    sd = Path((cd / "session.txt").read_text().strip())
+    f0 = int((cd / "f0.txt").read_text())
+    if sd not in zs:
+        zs[sd] = dict(np.load(sd / "camera/rokoko_cam.npz"))
+    z = zs[sd]
+    n = min(int(cv2.VideoCapture(str(cd / "clip.mp4")).get(cv2.CAP_PROP_FRAME_COUNT)),        # header can count a last
+            len(np.load(cd / "masks.npz")["hand"]))                                          # packet flagged discard
+    J = {j: z[j][f0:f0 + n].astype(float) for j in z if j not in ("Ku", "Ruw", "tuw")}
+    P = Proj(z)
+    elb = np.stack([P(torch.tensor(J[f"{s}LowerArm"])).cpu().numpy() for s in SIDES], 1)
+    R = side_regions(cd, n, elb)
+    w, conf, e, _ = wrists(cd, n, wrist, R)
+    hm_any = np.load(cd / "masks.npz")["wearer"][:n].any((1, 2))
+    return dict(cd=cd, sd=sd, f0=f0, n=n, J=J, w=w, conf=conf, e=e, R=R, agree=sam_agree(cd, w), rep=conf.any(1) & hm_any,
+                hm_any=hm_any, dropped=int((np.isfinite(np.load(cd / "wilor_wrists.npz")["wrist"][:n]).all(-1) & ~np.isfinite(w).all(-1)).sum())
+                if wrist == "wilor" else 0)
+
+
+def maps(v):
+    """Distance maps of one clip: outside the wearer mask (n, h, w), per side region ((n, 2, h, w) float32, (n, 2) usable),
+    hand blobs, wearer mask."""
+    cd, n, R = v["cd"], v["n"], v["R"]
+    sd_ = [np.stack([cv2.distanceTransform((R[f] != s).astype(np.uint8), cv2.DIST_L2, 3) * 4 if (R[f] == s).any()
+                     else np.zeros(R.shape[1:], np.float32) for s in range(2)]) for f in range(n)]   # no region: term off (no inf)
+    both = ((R == 0).any((1, 2)) & (R == 1).any((1, 2)))[:, None]                # (r2) only with a trustworthy split
+    dt, hm = distance_outside(cd, n)
+    return dict(dt=dt, hm=hm, bl=hand_blobs(cd, n),
+                side_dt=(np.stack(sd_).astype(np.float32), np.stack([(R == s).any((1, 2)) for s in range(2)], 1) & both))
+
+
+def batch(V, M):
+    """Clips V (prepare) with maps M -> one set of fit() inputs over all their frames + cid."""
+    cat = lambda k: np.concatenate([v[k] for v in V])
+    J = {j: torch.tensor(np.concatenate([v["J"][j] for v in V])) for j in V[0]["J"]}
+    B = max(m["bl"][0].shape[1] for m in M)
+    pts = torch.cat([torch.nn.functional.pad(m["bl"][0], (0, 0, 0, 0, 0, B - m["bl"][0].shape[1])) for m in M])
+    ok = torch.cat([torch.nn.functional.pad(m["bl"][1], (0, B - m["bl"][1].shape[1])) for m in M])
+    return dict(J=J, w=cat("w"), conf=cat("conf"), e=cat("e"), agree=cat("agree"), rep=cat("rep"),
+                cid=np.concatenate([np.full(v["n"], k) for k, v in enumerate(V)]),
+                dt=np.concatenate([m["dt"] for m in M]), bl=(pts, ok),
+                side_dt=(np.concatenate([m["side_dt"][0] for m in M]), np.concatenate([m["side_dt"][1] for m in M])))
+
+
+def split(res, V):
+    """fit() result over a batch -> one result per clip (as fit() of that clip alone)."""
+    out, o = [], 0
+    for k, v in enumerate(V):
+        s_ = slice(o, o + v["n"])
+        out.append(dict(out={kk: x[s_] for kk, x in res["out"].items()}, q=res["q"][s_], kc=res["kc"][s_], d=res["d"][s_],
+                        C=res["C"][s_], c=res["c"][s_], len=res["len"][min(k, len(res["len"]) - 1)],
+                        cam=(res["cam"][0][s_], res["cam"][1][s_])))
+        o += v["n"]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("clips", type=Path, nargs="+")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--wrist", choices=["wilor", "hand5"], default="wilor")
+    ap.add_argument("--chunk", type=int, default=16, help="clips fitted in one optimisation (GPU memory ~0.7 GB per clip)")
+    ap.add_argument("--debug", action="store_true", help="also the noseg / held-out check fits, summary columns and <clip>.mp4")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    rows, D = [], {}
-    for cd in a.clips:                                                          # pass 1: phone step + lengths per clip
-        sd = Path((cd / "session.txt").read_text().strip())
-        f0 = int((cd / "f0.txt").read_text())
-        z = np.load(sd / "camera/rokoko_cam.npz")
-        n = min(int(cv2.VideoCapture(str(cd / "clip.mp4")).get(cv2.CAP_PROP_FRAME_COUNT)),    # header can count a last
-                len(np.load(cd / "masks.npz")["hand"]))                                      # packet flagged discard
-        J = {j: torch.tensor(z[j][f0:f0 + n].astype(float)) for j in z.files if j not in ("Ku", "Ruw", "tuw")}
-        P = Proj(z)
-        w, conf, e, _ = wrists(cd, n, a.wrist)
-        dt, hm = distance_outside(cd, n)
-        bl = hand_blobs(cd, n)
-        agree = sam_agree(cd, w)
-        rep = conf.any(1) & hm.any((1, 2))                                     # lengths: confident wrist + arm mask
-        cam_seg = fit(J, P, w, conf, e, "cam", seg_dt=dt, blobs=bl)["cam"]          # 1 phone onto the arm segmentation
-        L = fit(J, P, w, conf, e, "arm", rep=rep, cam=cam_seg, seg_dt=dt, blobs=bl, agree=agree)["len"]
-        D[cd] = dict(sd=sd, f0=f0, z=z, n=n, J=J, P=P, w=w, conf=conf, e=e, dt=dt, hm=hm, bl=bl, rep=rep, cam=cam_seg, L=L, agree=agree)
-        print(cd.name, "clip lengths (cm)", (100 * L).cpu().numpy().round(1), "from", int(rep.sum()), "frames", flush=True)
-    for sd in {v["sd"] for v in D.values()}:                                    # one pair of lengths per session
-        V = [v for v in D.values() if v["sd"] == sd]
-        wt = torch.tensor([max(int(v["rep"].sum()), 1) for v in V], dtype=torch.float64)
-        Ls = (torch.stack([v["L"] for v in V]) * wt[:, None]).sum(0) / wt.sum()
-        for v in V:
+    rows, zs, V = [], {}, []
+    for cd in a.clips:
+        V.append(prepare(cd, a.wrist, zs))
+        print(cd.name, "WiLoR wrists on the wrong arm dropped:", V[-1]["dropped"], flush=True)
+    chunks = [[v for v in V if v["sd"] == sd][i:i + a.chunk] for sd in dict.fromkeys(v["sd"] for v in V)
+              for i in range(0, sum(v["sd"] == sd for v in V), a.chunk)]                  # never two sessions in one chunk
+    for C_ in chunks:                                                           # pass 1: phone step + lengths per clip
+        M = [maps(v) for v in C_]
+        b, P = batch(C_, M), Proj(zs[C_[0]["sd"]])
+        cam = fit(b["J"], P, b["w"], b["conf"], b["e"], "cam", seg_dt=b["dt"], blobs=b["bl"], cid=b["cid"])["cam"]   # 1 phone
+        L = fit(b["J"], P, b["w"], b["conf"], b["e"], "arm", rep=b["rep"], cam=cam, seg_dt=b["dt"], blobs=b["bl"], agree=b["agree"],
+                side_dt=b["side_dt"], cid=b["cid"])["len"]
+        o = 0
+        for k, v in enumerate(C_):
+            v["cam"], v["L"] = (cam[0][o:o + v["n"]].cpu(), cam[1][o:o + v["n"]].cpu()), L[k]
+            o += v["n"]
+            print(v["cd"].name, "clip lengths (cm)", (100 * v["L"]).cpu().numpy().round(1), "from", int(v["rep"].sum()), "frames", flush=True)
+    for sd in dict.fromkeys(v["sd"] for v in V):                                # one pair of lengths per session
+        S_ = [v for v in V if v["sd"] == sd]
+        wt = torch.tensor([max(int(v["rep"].sum()), 1) for v in S_], dtype=torch.float64)
+        Ls = (torch.stack([v["L"] for v in S_]) * wt[:, None]).sum(0) / wt.sum()
+        for v in S_:
             v["Ls"] = Ls
         print(sd.name[8:23], "session lengths (cm)", (100 * Ls).cpu().numpy().round(1), flush=True)
-    for cd in a.clips:                                                          # pass 2: arms with the session lengths
-        v = D[cd]
-        sd, f0, z, n, J, P, w, conf, e, dt, hm, bl, rep, cam_seg = (v[k] for k in ("sd", "f0", "z", "n", "J", "P", "w", "conf", "e", "dt",
-                                                                                  "hm", "bl", "rep", "cam"))
-        cap = cv2.VideoCapture(str(cd / "clip.mp4"))
+    for C_ in chunks:                                                           # pass 2: arms with the session lengths
+        M = [maps(v) for v in C_]
+        b, z = batch(C_, M), zs[C_[0]["sd"]]
+        P = Proj(z)
         Pnp = lambda X, P=P: P(torch.tensor(X)).cpu().numpy()
-        name = f"{sd.name[8:23]}_{f0}"
-        hide = ((np.arange(n) // 20) % 3 == 1)[:, None] & np.isfinite(w).all(-1)
-        wh, ch = np.where(hide[..., None], np.nan, w), conf & ~hide
-        res = {}
-        for seg in (False, True):
-            kw = dict(cam=cam_seg, seg_dt=dt, blobs=bl) if seg else {}
-            res[seg] = fit(J, P, w, conf, e, "arm", lengths=v["Ls"], agree=v["agree"], **kw)
-            ho = fit(J, P, wh, ch, e, "arm", lengths=v["Ls"], agree=v["agree"] & ~hide, **kw)
-            pw = np.stack([Pnp(ho["out"]["W", i]) for i in range(2)], 1)
-            res[seg, "ho"] = np.linalg.norm(pw - w, axis=-1)[hide & conf]
-        raw_w = np.stack([Pnp(J[f"{s}Hand"].cpu().numpy()) for s in SIDES], 1)
-        raw_e = np.stack([Pnp(J[f"{s}LowerArm"].cpu().numpy()) for s in SIDES], 1)
-        raw_s = np.stack([Pnp(J[f"{s}UpperArm"].cpu().numpy()) for s in SIDES], 1)
-        row = dict(clip=name, agree_frames=int(v["agree"].sum()), upper_cm=100 * v["Ls"][0].item(), fore_cm=100 * v["Ls"][1].item(), rep_frames=int(rep.sum()), conf_wrist_frames=int(conf.sum()), wrist_frames=int(np.isfinite(w).all(-1).sum()),
-                   arm_mask_frames=int(hm.any((1, 2)).sum()),
-                   hand_reached_raw=covered(bl, [raw_w[:, 0], raw_w[:, 1]]),
-                   arm_in_mask_raw=in_mask(np.stack([arm_samples(raw_s[:, i], raw_e[:, i], raw_w[:, i]) for i in range(2)], 1), hm),
-                   wrist_px_raw=np.nanmedian(np.linalg.norm(raw_w - w, axis=-1)[conf]),
-                   elbow_px_raw=np.nanmedian(np.linalg.norm(raw_e - e, axis=-1)),
-                   heldout_px_raw=np.median(np.linalg.norm(raw_w - w, axis=-1)[hide & conf]))
-        for seg in (False, True):
-            r, k = res[seg], "seg" if seg else "noseg"
-            pw = np.stack([Pnp(r["out"]["W", i]) for i in range(2)], 1)
-            pe = np.stack([Pnp(r["out"]["E", i]) for i in range(2)], 1)
-            ps = np.stack([Pnp(r["out"]["S", i]) for i in range(2)], 1)
-            row |= {f"hand_reached_{k}": covered(bl, [pw[:, 0], pw[:, 1], Pnp(r["out"]["P", 0]), Pnp(r["out"]["P", 1])]),
-                    f"arm_in_mask_{k}": in_mask(np.stack([arm_samples(ps[:, i], pe[:, i], pw[:, i]) for i in range(2)], 1), hm),
-                    f"wrist_px_{k}": np.nanmedian(np.linalg.norm(pw - w, axis=-1)[conf]),
-                    f"elbow_px_{k}": np.nanmedian(np.linalg.norm(pe - e, axis=-1)),
-                    f"heldout_px_{k}": np.median(res[seg, "ho"]),
-                    f"sh_deg_med_{k}": np.degrees(np.median(np.linalg.norm(r["q"], axis=-1))),
-                    f"sh_deg_max_det_{k}": np.degrees(np.linalg.norm(r["q"], axis=-1)[np.isfinite(w).all(-1)].max(initial=0)),
-                    f"sh_deg_max_nodet_{k}": np.degrees(np.linalg.norm(r["q"], axis=-1)[~np.isfinite(w).all(-1)].max(initial=0)),
-                    f"el_deg_max_{k}": np.degrees(np.abs(r["d"]).max()),
-                    f"cl_deg_med_{k}": np.degrees(np.median(np.linalg.norm(r["kc"], axis=-1))),
-                    f"cl_deg_max_{k}": np.degrees(np.linalg.norm(r["kc"], axis=-1).max()),
-                    f"sh_point_cm_max_{k}": 100 * np.linalg.norm(np.stack([r["out"]["S", i] for i in range(2)], 1)
-                                                               - np.einsum("nij,nsj->nsi", r["C"], np.stack([J[f"{s}UpperArm"].cpu().numpy() for s in SIDES], 1)) - r["c"][:, None], axis=-1).max(),
-                    f"cam_deg_max_{k}": np.degrees(np.arccos(np.clip((np.trace(r["C"], axis1=1, axis2=2) - 1) / 2, -1, 1)).max()),
-                    f"cam_cm_max_{k}": 100 * np.linalg.norm(r["c"], axis=1).max()}
-        rows.append(row)
-        print({k: round(v, 2) if isinstance(v, float) else v for k, v in row.items()}, flush=True)
-        sk = [skeleton(z, J, f0, Pnp)[0]] + [skeleton(z, J, f0, Pnp, res[s])[0] for s in (False, True)]
-        np.savez_compressed(a.out / f"{name}.npz", f0=f0, lengths=v["Ls"].cpu().numpy(),
-                            det=np.isfinite(w).all(-1), **{f"{k}_{p}": res[s][p] for k, s in (("noseg", False), ("seg", True)) for p in ("q", "kc", "d", "C", "c")},
-                            **{f"{k}_{j}": v for k, s in (("noseg", False), ("seg", True)) for j, v in skeleton(z, J, f0, Pnp, res[s])[1].items()})
-        draw(cap, n, sk, w, conf, e, hm, name, f0, a.out / f"{name}.mp4")
+        cam = (torch.cat([v["cam"][0] for v in C_]).to(b["J"]["hip"].device), torch.cat([v["cam"][1] for v in C_]).to(b["J"]["hip"].device))
+        Ls, cid = C_[0]["Ls"], b["cid"]
+        res = {True: split(fit(b["J"], P, b["w"], b["conf"], b["e"], "arm", lengths=Ls, agree=b["agree"], cam=cam, seg_dt=b["dt"],
+                               blobs=b["bl"], side_dt=b["side_dt"], cid=cid), C_)}
+        if a.debug:                                                             # check fits: no seg; wrists hidden in blocks
+            hide = np.concatenate([((np.arange(v["n"]) // 20) % 3 == 1) for v in C_])[:, None] & np.isfinite(b["w"]).all(-1)
+            wh, ch = np.where(hide[..., None], np.nan, b["w"]), b["conf"] & ~hide
+            res[False] = split(fit(b["J"], P, b["w"], b["conf"], b["e"], "arm", lengths=Ls, agree=b["agree"], cid=cid), C_)
+            for seg in (False, True):
+                kw = dict(cam=cam, seg_dt=b["dt"], blobs=b["bl"], side_dt=b["side_dt"]) if seg else {}
+                ho = split(fit(b["J"], P, wh, ch, b["e"], "arm", lengths=Ls, agree=b["agree"] & ~hide, cid=cid, **kw), C_)
+                o = 0
+                for k, v in enumerate(C_):
+                    pw = np.stack([Pnp(ho[k]["out"]["W", i]) for i in range(2)], 1)
+                    hk, ck = hide[o:o + v["n"]], v["conf"]
+                    v[seg, "ho"] = np.linalg.norm(pw - v["w"], axis=-1)[hk & ck]
+                    o += v["n"]
+        for k, (v, m) in enumerate(zip(C_, M)):
+            f0, n, w, conf, e, hm, bl = v["f0"], v["n"], v["w"], v["conf"], v["e"], m["hm"], m["bl"]
+            J = {j: torch.tensor(x) for j, x in v["J"].items()}
+            r_ = {seg: res[seg][k] for seg in res}
+            name = f"{v['sd'].name[8:23]}_{f0}"
+            raw_w = np.stack([Pnp(J[f"{s}Hand"].cpu().numpy()) for s in SIDES], 1)
+            raw_e = np.stack([Pnp(J[f"{s}LowerArm"].cpu().numpy()) for s in SIDES], 1)
+            raw_s = np.stack([Pnp(J[f"{s}UpperArm"].cpu().numpy()) for s in SIDES], 1)
+            row = dict(clip=name, agree_frames=int(v["agree"].sum()), upper_cm=100 * Ls[0].item(), fore_cm=100 * Ls[1].item(), rep_frames=int(v["rep"].sum()), conf_wrist_frames=int(conf.sum()), wrist_frames=int(np.isfinite(w).all(-1).sum()),
+                       arm_mask_frames=int(hm.any((1, 2)).sum()),
+                       hand_reached_raw=covered(bl, [raw_w[:, 0], raw_w[:, 1]]),
+                       arm_in_mask_raw=in_mask(np.stack([arm_samples(raw_s[:, i], raw_e[:, i], raw_w[:, i]) for i in range(2)], 1), hm),
+                       wrist_px_raw=np.nanmedian(np.linalg.norm(raw_w - w, axis=-1)[conf]),
+                       elbow_px_raw=np.nanmedian(np.linalg.norm(raw_e - e, axis=-1)))
+            if a.debug:
+                row["heldout_px_raw"] = np.median(np.linalg.norm(raw_w - w, axis=-1)[(((np.arange(n) // 20) % 3 == 1)[:, None] & np.isfinite(w).all(-1)) & conf])
+            for seg in r_:
+                r, kk = r_[seg], "seg" if seg else "noseg"
+                pw = np.stack([Pnp(r["out"]["W", i]) for i in range(2)], 1)
+                pe = np.stack([Pnp(r["out"]["E", i]) for i in range(2)], 1)
+                ps = np.stack([Pnp(r["out"]["S", i]) for i in range(2)], 1)
+                row |= {f"hand_reached_{kk}": covered(bl, [pw[:, 0], pw[:, 1], Pnp(r["out"]["P", 0]), Pnp(r["out"]["P", 1])]),
+                        f"arm_in_mask_{kk}": in_mask(np.stack([arm_samples(ps[:, i], pe[:, i], pw[:, i]) for i in range(2)], 1), hm),
+                        f"wrist_px_{kk}": np.nanmedian(np.linalg.norm(pw - w, axis=-1)[conf]),
+                        f"elbow_px_{kk}": np.nanmedian(np.linalg.norm(pe - e, axis=-1)),
+                        f"sh_deg_med_{kk}": np.degrees(np.median(np.linalg.norm(r["q"], axis=-1))),
+                        f"sh_deg_max_det_{kk}": np.degrees(np.linalg.norm(r["q"], axis=-1)[np.isfinite(w).all(-1)].max(initial=0)),
+                        f"sh_deg_max_nodet_{kk}": np.degrees(np.linalg.norm(r["q"], axis=-1)[~np.isfinite(w).all(-1)].max(initial=0)),
+                        f"el_deg_max_{kk}": np.degrees(np.abs(r["d"]).max()),
+                        f"cl_deg_med_{kk}": np.degrees(np.median(np.linalg.norm(r["kc"], axis=-1))),
+                        f"cl_deg_max_{kk}": np.degrees(np.linalg.norm(r["kc"], axis=-1).max()),
+                        f"sh_point_cm_max_{kk}": 100 * np.linalg.norm(np.stack([r["out"]["S", i] for i in range(2)], 1)
+                                                                    - np.einsum("nij,nsj->nsi", r["C"], np.stack([J[f"{s}UpperArm"].cpu().numpy() for s in SIDES], 1)) - r["c"][:, None], axis=-1).max(),
+                        f"cam_deg_max_{kk}": np.degrees(np.arccos(np.clip((np.trace(r["C"], axis1=1, axis2=2) - 1) / 2, -1, 1)).max()),
+                        f"cam_cm_max_{kk}": 100 * np.linalg.norm(r["c"], axis=1).max()}
+                if a.debug:
+                    row[f"heldout_px_{kk}"] = np.median(v[seg, "ho"])
+            rows.append(row)
+            print({kk: round(x, 2) if isinstance(x, float) else x for kk, x in row.items()}, flush=True)
+            np.savez_compressed(a.out / f"{name}.npz", f0=f0, lengths=Ls.cpu().numpy(), det=np.isfinite(w).all(-1),
+                                **{f"{kk}_{p_}": r_[seg][p_] for kk, seg in (("noseg", False), ("seg", True)) if seg in r_ for p_ in ("q", "kc", "d", "C", "c")},
+                                **{f"{kk}_{j}": x for kk, seg in (("noseg", False), ("seg", True)) if seg in r_
+                                   for j, x in skeleton(z, J, f0, Pnp, r_[seg])[1].items()})
+            if a.debug:
+                sk = [skeleton(z, J, f0, Pnp)[0]] + [skeleton(z, J, f0, Pnp, r_[s])[0] for s in (False, True)]
+                draw(cv2.VideoCapture(str(v["cd"] / "clip.mp4")), n, sk, w, conf, e, v["R"], name, f0, a.out / f"{name}.mp4",
+                     np.load(v["cd"] / "wilor_wrists.npz")["kp2d"][:n])
+        del M, b
+        torch.cuda.empty_cache()
     df = pd.DataFrame(rows)
     df.to_csv(a.out / "summary.csv", index=False)
     print(df.round(2).T.to_string())
 
 
-def draw(cap, n, sk, w, conf, e, hm, name, f0, path):
+def draw(cap, n, sk, w, conf, e, hm, name, f0, path, kp=None):
     chains = [("", TORSO)] + [(s, c) for s in SIDES for c in (ARM, LEG)]
-    labels = ["raw Rokoko", "fit, no seg", "fit + SAM arm mask"]
+    labels = ["raw Rokoko", "fit, no seg", "fit + own-side regions (r1 r2)"]
     enc = subprocess.Popen([FF, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "1920x480", "-r", "30", "-i", "-",
                             "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p", str(path)], stdin=subprocess.PIPE)
     for k in range(n):
@@ -463,9 +620,15 @@ def draw(cap, n, sk, w, conf, e, hm, name, f0, path):
         panels = []
         for p, (S, lab) in enumerate(zip(sk, labels)):
             A = im.copy()
-            if p == 2 and hm[k].any():
-                m = cv2.resize(hm[k].astype(np.uint8), A.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
-                A[m] = (0.5 * A[m] + (0, 127, 0)).astype(np.uint8)
+            if p == 2:                                                          # left / right arm regions
+                Rk = cv2.resize(hm[k].astype(np.int16), A.shape[1::-1], interpolation=cv2.INTER_NEAREST)
+                for s_, col in ((0, (0, 140, 255)), (1, (255, 120, 0))):
+                    m = Rk == s_
+                    A[m] = (0.55 * A[m] + 0.45 * np.array(col)).astype(np.uint8)
+                for i in range(2 if kp is not None and k < len(kp) else 0):
+                    for u, v_ in HAND_BONES:
+                        if np.isfinite(kp[k, i, [u, v_]]).all():
+                            cv2.line(A, tuple(int(x) for x in kp[k, i, u]), tuple(int(x) for x in kp[k, i, v_]), (255, 0, 255), 4, cv2.LINE_AA)
             for s, c in chains:
                 pts = [S.get(j.format(s=s)) for j in c]
                 for u, v in zip(pts[:-1], pts[1:]):
@@ -481,7 +644,7 @@ def draw(cap, n, sk, w, conf, e, hm, name, f0, path):
             cv2.putText(A, f"{lab}  f{f0 + k}", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
             panels.append(A)
         fr = np.hstack(panels)
-        cv2.putText(fr, f"{name}  yellow dot wrist target (filled = confident)  cyan x RTM elbow  green = SAM arm", (6, 470),
+        cv2.putText(fr, f"{name}  yellow dot WiLoR wrist kept (filled = confident)  magenta WiLoR hand  orange / blue = left / right arm region", (6, 470),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
         enc.stdin.write(fr.tobytes())
     enc.stdin.close(); enc.wait()

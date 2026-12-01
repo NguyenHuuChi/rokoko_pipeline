@@ -91,8 +91,8 @@ def scan(raw: Path) -> list:
             except zipfile.BadZipFile as e:
                 print(f"  [corrupt zip] {d.relative_to(raw)}/{z.name}: {e} -> skipped")
                 continue
-            except KeyError:                               # camera-only take: no frame timestamps / clock sync
-                print(f"  [no timing] {d.relative_to(raw)}/{z.name}: no frame_timestamps or clock_sync -> skipped")
+            except (KeyError, IndexError):                 # camera-only take, or clock sync off (early app: 0 anchors)
+                print(f"  [no timing] {d.relative_to(raw)}/{z.name}: no frame_timestamps or clock_sync anchor -> skipped")
                 continue
             key = "_".join(session_name(z).split("_")[:6])  # session_YYYYMMDD_HHMMSS_device_n_hash
             if key in seen:                                # same take exported in both layouts

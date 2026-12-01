@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync + clean + camera for every session (run inside tmux; CPU only):
-#   bash run_final.sh
+#   bash run_final.sh                 ONLY=<comma-separated session-name substrings> bash run_final.sh: only those
 #   1 sync    prepare_mocap.py: pair raw zip <-> Rokoko CSV, fit_rokoko.py measures the clock offset, cuts both to the
 #             common span, one Rokoko row per video frame
 #   2 clean   clean_mocap.py --force: freezes > 0.5 s cut (session -> sub-sessions, segments.csv), sub-sessions < 3 s
@@ -13,13 +13,13 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/.env" ] || { echo "copy .env.example to .env first"; exit 1; }
 set -a; . "$HERE/.env"; set +a
-RAW=$RAW_ROOT; OUT=$OUT_ROOT
+RAW=${RAW:-$RAW_ROOT}; OUT=${OUT:-$OUT_ROOT}                                   # RAW= / OUT= override .env (e.g. the 5090 sessions)
 APY=$PY_PIPELINE; PY=${PY_CLEAN:-$PY_PIPELINE}
 LOG=$OUT/final_run.log
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
 
 log "1/3 sync"
-python3 "$HERE/prepare_mocap.py" "$RAW" "$OUT" --ffmpeg-dir "${FFMPEG_DIR:-}" --clean-python "$PY" -j 6 >> "$LOG" 2>&1
+python3 "$HERE/prepare_mocap.py" "$RAW" "$OUT" --ffmpeg-dir "${FFMPEG_DIR:-}" --clean-python "$PY" -j ${JOBS:-6} ${ONLY:+--only "$ONLY"} >> "$LOG" 2>&1
 log "2/3 clean (freeze split, raw bone lengths)"
 "$PY" "$HERE/clean_mocap.py" "$OUT" --force >> "$LOG" 2>&1
 log "3/3 camera"

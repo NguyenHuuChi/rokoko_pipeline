@@ -190,8 +190,13 @@ def convert(session: Path, staging: Path, tz_offset_min=None, log=print) -> dict
         if p.suffix == ".png" or p.name in ("camera_info.json", "video_frame_index.csv"):
             (staging / "depth" / p.name).symlink_to(p.resolve())
     # clock anchors + manifest
-    pd.DataFrame(anchors)[["sequence", "reason", "timestamp_ns", "monotonic_before_ns", "unix_time_ms", "monotonic_after_ns",
-                           "sampling_span_ns"]].to_csv(staging / "clock_anchors.csv", index=False)
+    an = pd.DataFrame(anchors)
+    for c, v in (("sequence", range(len(an))), ("reason", "session_name"), ("monotonic_before_ns", an.timestamp_ns),
+                 ("monotonic_after_ns", an.timestamp_ns), ("sampling_span_ns", 0)):   # one-instant anchor (mcap_session.py,
+        if c not in an:                                                              # clock sync off): fill the rest
+            an[c] = list(v) if isinstance(v, range) else v
+    an[["sequence", "reason", "timestamp_ns", "monotonic_before_ns", "unix_time_ms", "monotonic_after_ns",
+        "sampling_span_ns"]].to_csv(staging / "clock_anchors.csv", index=False)
     man = {"schema_version": SCHEMA, "converted_from": str(session.resolve()), "converted_at_utc": datetime.now(timezone.utc).isoformat(),
            "source_layout": "raw phone session (metadata.json + mocap/)", "clock_sync": meta["clock_sync"], "videos": videos,
            "frame_timestamps": {"csv": "frame_timestamps.csv", "wall_clock": "nearest clock anchor + monotonic difference",

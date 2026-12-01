@@ -39,8 +39,10 @@ FINGER = ("leftIndexProximal", "rightIndexProximal")
 
 def find_zip(raw: Path, sd: Path) -> Path:
     key = "_".join(sd.name.split("_")[1:3])                     # session_<YYYYMMDD>_<HHMMSS>_...
-    hits = [z for z in raw.glob(f"{sd.parent.relative_to(sd.parents[2])}/*{key}*.zip")]
-    hits = hits or list(raw.glob(f"*/*/*{key}*.zip"))
+    rel = sd.parent.relative_to(sd.parents[2])                  # <date>/<pair> (base) or <date>/<uuid8> (5090 upload)
+    hits = list(raw.glob(f"{rel}/*{key}*.zip")) or list(raw.glob(f"5090/sessions/{rel}/*{key}*.zip"))   # its own tree first
+    hits = hits or list(raw.glob(f"*/*/*{key}*.zip")) or list(raw.glob(f"5090/sessions/*/*/*{key}*.zip"))
+    hits = [z for z in hits if zipfile.is_zipfile(z)]           # a corrupt copy (bad header) is skipped
     if not hits:
         raise FileNotFoundError(f"no raw zip for {sd.name}")
     return sorted(hits, key=lambda z: (not z.name.startswith("project1b"), z.name))[0]
@@ -102,7 +104,8 @@ def build(sd: Path, raw: Path):
             if not f.exists():
                 f.symlink_to(sync_mp4)
         if not list(root.glob("rokoko_recording_*.csv")):        # converter wants exactly one: our paired CSV
-            src = next(raw.glob(f"*/*/{rep['csv'].replace('_raw', '')}"), None) or next(raw.glob(f"*/*/{rep['csv']}"))
+            src = next((f for t in ("*/*", "5090/sessions/*/*") for n in (rep['csv'].replace('_raw', ''), rep['csv'])
+                        for f in raw.glob(f"{t}/{n}")))                 # base layout, or the 5090 upload's link
             (root / src.name).symlink_to(src)
         ses = out / "session"
         if not (ses / "sync_manifest.json").exists():

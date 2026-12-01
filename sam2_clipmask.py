@@ -53,6 +53,16 @@ def model(ckpt):
         sp, de = out
         return torch.cat([sp, p.type_emb[p.typ].expand(sp.shape[0], 1, -1).to(sp.dtype)], 1), de
     p.sam_prompt_encoder.register_forward_hook(hook)
+    get = p._get_image_feature
+
+    def cached(st, frame_idx, batch_size):                                  # SAM 2 keeps only the last frame's image features;
+        allf = st.setdefault("all_features", {})                            # every track() re-ran the image encoder on every
+        if frame_idx in allf:                                               # frame: keep all frames of the clip (same features)
+            st["cached_features"] = {frame_idx: allf[frame_idx]}
+        out = get(st, frame_idx, batch_size)
+        allf[frame_idx] = st["cached_features"][frame_idx]
+        return out
+    p._get_image_feature = cached
     return p
 
 

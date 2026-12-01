@@ -39,6 +39,7 @@ import math
 import shutil
 import statistics
 import subprocess
+import os
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -790,6 +791,8 @@ def build_ffmpeg_cmd(vinfo: VideoInfo, dst: Path, ss: float, dur: float, nframes
         cmd += ["-c:v", enc]
         if enc.startswith("libx26"):
             cmd += ["-crf", str(args.crf), "-preset", args.preset]
+            if os.environ.get("SYNC_FFMPEG_THREADS"):                       # cap x264 threads: auto on a many-core node
+                cmd += ["-threads", os.environ["SYNC_FFMPEG_THREADS"]]       # takes GBs per encode (parallel syncs OOM)
         else:
             cmd += ["-b:v", str(args.bitrate or max(int(vinfo.bit_rate * 1.1), 4_000_000))]
         cmd += ["-pix_fmt", "yuv420p"]

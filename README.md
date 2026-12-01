@@ -59,7 +59,7 @@ cp .env.example .env        # then edit: RAW_ROOT, OUT_ROOT, the four pythons, F
 
 ```bash
 hf auth login               # account with access to the private weights repo
-bash download_models.sh     # models/ + third_party/WiLoR (code + its weights)
+bash download_models.sh     # models/ + third_party/WiLoR (code + its weights) + third_party/FAH, models/fah (hand detector)
 ```
 
 **MANO (by hand, its license forbids sharing it)**: WiLoR needs it. Register at https://mano.is.tue.mpg.de, download
@@ -92,8 +92,12 @@ JOB=<slurm id> bash run_arm2d.sh SESSION_DIR               # same, GPU steps ins
 JOB=<slurm id> bash run_arm2d.sh SESSION_DIR 0 2400        # only the 240-frame clips starting at these frames
 ```
 
-Use tmux. Expect roughly 6-7 GPU minutes per 240-frame clip. Finished clip steps are skipped on a rerun.
-Options: `WRIST=wilor` (default) or `hand5`; `SEG=sam2` (default) or `sam3`; `LEN=240`.
+Use tmux (or `setsid nohup`). About 1.5 min per 240-frame clip on one H100 (cut ~3 s with 4 at once, RTMPose + hand5
+~16 s, FAH ~3 s, SAM 2.1 ~14 s, WiLoR ~30 s, fit ~7-12 s, filter ~4 s). Finished clip steps are skipped on a rerun (to redo the
+hands of clips made before the FAH step, delete their `wilor_wrists.npz`; `fah.npz` is then made first).
+Options: `WRIST=wilor` (default) or `hand5`; `SEG=sam2` (default) or `sam3`; `LEN=240`; `CUTS=4` clips cut at once;
+`CHUNK=16` clips per fit optimisation (~0.7 GB GPU each); `DEBUG=1` adds the check fits (noseg, held-out) and the fit /
+filter videos.
 
 ## 5. Output: `OUT_ROOT/<date>/<group>/<session>/`
 
@@ -104,7 +108,7 @@ Options: `WRIST=wilor` (default) or `hand5`; `SEG=sam2` (default) or `sam3`; `LE
 | `*_perframe_clean.csv` | cleaned; row i = video frame i; `valid` (0 = do not use), `segment`, `repaired`, `gap_ms` |
 | `segments.csv` | kept continuous pieces |
 | `camera/rokoko_cam.npz` | joints in the camera frame + projection (`Ku`, `Ruw`, `tuw`) |
-| `arm2d/clips/<start>/` | clip.mp4, detections, masks, `wilor_wrists.npz` |
+| `arm2d/clips/<start>/` | clip.mp4, detections (`hands.npz`, `rtm_body.npz`, `fah.npz`), masks, `wilor_wrists.npz` (2D hand keypoints `kp2d`; WiLoR's 3D hand: `kp3d_rel` joints minus wrist in camera axes, m, and `mano` axis-angle 58 = global 3, hand pose 45, betas 10, left hands in MANO-left convention; absolute hand position: the GT wrist) |
 | `arm2d/fit/<clip>.npz` | **labels**: every joint in the corrected camera frame (`seg_<joint>`) |
 | `arm2d/fit/<clip>_keep.npy` | frames that passed the last filter; use only these |
 
@@ -117,10 +121,10 @@ Rokoko axes: y up, **left-handed**. Mirror x for a right-handed frame: position 
 | 1 sync | `prepare_mocap.py`, `fit_rokoko.py` | pairs video and CSV, measures the clock offset from motion, one Rokoko row per video frame |
 | 2 clean | `clean_mocap.py` | cuts stream freezes > 0.5 s, repairs glitches and smooths joint directions (bone lengths never change), drops pieces < 3 s, removes wrong poses |
 | 3 camera | `camera_adapter.py`, `rokoko_cam.py` | head -> camera geometry from motion |
-| 4 detect | `hung5_detect.py` | hand5 wrists, RTMPose elbows / shoulders |
+| 4 detect | `hung5_detect.py`, `fah_detect.py` | hand5 wrists, RTMPose elbows / shoulders; FAH hand boxes with left / right |
 | 5 masks | `sam2_clipmask.py` (or `handseg_clipmask.py`) | wearer's arm + hand masks, fine-tuned SAM 2.1 base+ |
-| 6 hands | `wilor_wrists.py`, `hand_track.py` | WiLoR on our masks, sides tracked, wrists smoothed |
-| 7 arm fit | `arm2d_fit.py` | small camera correction (<= 3 deg, <= 5 cm), then arms bent to wrists and masks |
+| 6 hands | `wilor_wrists.py`, `hand_track.py`, `fah_detect.py` | WiLoR on our masks, sides tracked, wrists smoothed; where a FAH box lies on the wearer-checked masks (>= 25 %), WiLoR on that box with FAH's side instead (keeps the sides apart when the hands touch; bystanders / feet are not on the masks) |
+| 7 arm fit | `arm2d_fit.py`, `arm_regions.py` | small camera correction (<= 3 deg, <= 5 cm), then arms bent to wrists and masks; left / right arm regions (each arm enters through the image border, the first entry along the border is the left arm): with both regions in view, a wrist off its own arm's region is dropped (the side holds its offsets) and each arm is kept inside its own region |
 | 8 filter | `arm2d_filter.py` | drops stretches where the arms still miss the image |
 | QA | `sync_check.py`, `make_split.py` | Rokoko head vs ARKit; train / test split |
 

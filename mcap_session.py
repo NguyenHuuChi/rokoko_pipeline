@@ -13,6 +13,7 @@ rokoko_manus_* CSV is a Rokoko CSV plus Manus hand columns).
 import csv
 import io
 import json
+from datetime import datetime
 import re
 import sys
 import zipfile
@@ -89,6 +90,17 @@ def export(mcap: Path, put, calibration: dict):
     return len(vfi), len(pose), len(dfr)
 
 
+def with_anchor(meta, name):
+    """Early app versions recorded with clock sync off (clock_sync.anchors empty): no wall clock anywhere (MCAP times are
+    monotonic too).  One anchor from the session name (local time, 1 s resolution) at session_start_timestamp_ns, so
+    prepare_mocap.py can pair the take; fit_rokoko.py then measures the true offset from motion (+-60 s search)."""
+    t = datetime.strptime(re.search(r"(\d{8}_\d{6})", name).group(1), "%Y%m%d_%H%M%S").timestamp()
+    m = json.loads(json.dumps(meta))
+    m["clock_sync"]["anchors"] = [{"unix_time_ms": t * 1000, "timestamp_ns": int(meta["session_start_timestamp_ns"]),
+                                   "source": "session name (clock sync off), +-1 s"}]
+    return m
+
+
 def build(phone: Path, csv_path: Path, out: Path):
     meta = json.loads((phone / "metadata.json").read_text())
     mcap = phone / meta["sensor_mcap_filename"]
@@ -102,7 +114,9 @@ def build(phone: Path, csv_path: Path, out: Path):
         put = lambda rel, b: zf.writestr(f"{name}/{rel}", b)
         zf.write(phone / meta["primary_video_filename"], f"{name}/{meta['primary_video_filename']}")
         for k in KEEP:
-            if (phone / k).exists():
+            if k == "metadata.json" and not meta.get("clock_sync", {}).get("anchors"):
+                put(k, json.dumps(with_anchor(meta, name), indent=2).encode())   # early app: clock sync off
+            elif (phone / k).exists():
                 zf.write(phone / k, f"{name}/{k}")
         n = export(mcap, put, json.loads((phone / "calibration.json").read_text()))
     tmp.rename(zp)

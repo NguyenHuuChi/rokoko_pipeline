@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from clean_mocap import clean
+from clean_mocap import clean, implausible
 
 rng = np.random.default_rng(0)
 t = np.cumsum(rng.uniform(0.030, 0.037, 1800))            # ~30 Hz Rokoko with jitter, 60 s
@@ -96,3 +96,32 @@ assert ok2.sum() <= n_samples + 1, "60 fps: more kept frames than Rokoko samples
 shin2 = out2["leftLeg_pos_y"].to_numpy() - out2["leftFoot_pos_y"].to_numpy()
 assert np.abs(shin2 - 0.37).max() < 1e-6, "60 fps: shin length changed"
 print("OK: 60 fps video -> Rokoko-driven pairing, %d of %d frames kept (one per sample)" % (ok2.sum(), len(ok2)))
+
+# wrong-pose filter: held twist / seated split / backward thigh flagged; quick turn, standing split, kneeling kept
+JS = ["hip", "neck", "leftUpLeg", "rightUpLeg", "leftLeg", "rightLeg", "leftUpperArm", "rightUpperArm", "leftFoot", "rightFoot"]
+
+
+def pose(hip, twist=0.0, spread=0.3, knee=0.0):         # raw Rokoko axes (left-handed, y up), facing +z: left is at -x
+    a = np.radians(twist)
+    c, s = .2 * np.cos(a), .2 * np.sin(a)
+    P = dict(hip=(0, hip, 0), neck=(0, hip + .55, 0), leftUpLeg=(-.1, hip, 0), rightUpLeg=(.1, hip, 0), leftLeg=(-.1, hip - .3, knee),
+             rightLeg=(.1, hip - .3, knee), leftUpperArm=(-c, hip + .5, -s), rightUpperArm=(c, hip + .5, s),
+             leftFoot=(-spread / 2, .1, 0), rightFoot=(spread / 2, .1, 0))
+    return np.array([P[j] for j in JS], float)
+
+
+def flagged(base, odd, sec):
+    X = np.repeat(pose(**base)[None], 1800, 0)
+    X[600:600 + int(sec * 30)] = pose(**{**base, **odd})
+    return implausible(X, JS, np.zeros(1800, int), 30.0)
+
+
+STAND, SIT = dict(hip=.9), dict(hip=.45, knee=.3)
+for base, odd, sec, want in ((STAND, {}, 20, 0), (SIT, {}, 20, 0), (STAND, dict(twist=80), 20, 1), (STAND, dict(twist=80), 2, 0), (STAND, dict(twist=40), 20, 0),
+                             (SIT, dict(spread=1.2), 20, 1), (STAND, dict(spread=1.2), 20, 0), (SIT, dict(knee=-.2), 20, 1), (SIT, dict(knee=0.), 20, 0)):
+    f = flagged(base, odd, sec)
+    if want:
+        assert f[600:1200].mean() > .9 and f[:400].sum() == 0 and f[1400:].sum() == 0, (base, odd, sec)
+    else:
+        assert not f.any(), (base, odd, sec)
+print("OK: wrong-pose filter: held twist / seated split / backward thigh flagged, quick turn / standing split / kneeling kept")
