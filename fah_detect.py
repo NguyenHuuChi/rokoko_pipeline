@@ -47,18 +47,27 @@ def box_iou(a, b):
     return inter / ua if ua > 1e-6 else 0.0
 
 
-def load_rtm_wrists(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
-    """Return (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing."""
+def load_rtm_wrists_with_conf(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
+    """Return (wr, wr_conf): wr (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing; wr_conf (n_frames, 2)."""
     wr = np.full((n_frames, 2, 2), np.nan, np.float32)
+    wr_conf = np.zeros((n_frames, 2), np.float32)
     if not rtm_path.is_file():
-        return wr
+        return wr, wr_conf
     z = np.load(rtm_path)
     fr = z["frame"].astype(int)
     k = (fr >= 0) & (fr < n_frames)
     fr = fr[k]
     kp = z["kp"][k][:, 9:11].astype(np.float32)
-    cf = z["conf"][k][:, 9:11] >= min_conf
+    raw_cf = z["conf"][k][:, 9:11].astype(np.float32)
+    cf = raw_cf >= min_conf
     wr[fr] = np.where(cf[..., None], kp, np.nan)
+    wr_conf[fr] = raw_cf
+    return wr, wr_conf
+
+
+def load_rtm_wrists(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
+    """Return (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing."""
+    wr, _ = load_rtm_wrists_with_conf(rtm_path, n_frames, min_conf=min_conf)
     return wr
 
 
@@ -241,7 +250,7 @@ def lock_and_smooth_boxes(matched_boxes, wr, max_gap=3, win=5):
     return out_boxes, raw_valid, np.isfinite(out_boxes[..., 0])
 
 
-def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45):
+def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fallback_conf: float = 0.5):
     """Run FAH detector + L/R lock on a clip directory for `fah` (M3a) or `fasam` (M3b)."""
     t0 = time.perf_counter()
     cap = cv2.VideoCapture(str(cd / "clip.mp4"))
@@ -253,12 +262,15 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45):
         frames.append(im)
     cap.release()
     n = len(frames)
-    wr = load_rtm_wrists(cd / "rtm_body.npz", n)
+    Hc, Wc = (frames[0].shape[:2] if n > 0 else (TH, TW))
+    wr, wr_conf = load_rtm_wrists_with_conf(cd / "rtm_body.npz", n)
 
     matched = np.full((n, 2, 4), np.nan, np.float32)
     scores_arr = np.full((n, 2), np.nan, np.float32)
     prev_box, prev_age = [None, None], [999, 999]
-    anchor_frames, anchor_masks = [], []
+    anchor_frames, anchor_masks, anchor_valid = [], [], []
+    # Single-hand FAH mask candidates for Fallback 1 when no 2-hand apart anchor exists
+    single_cands: dict[int, dict[int, np.ndarray]] = {}
 
     for f, im in enumerate(frames):
         boxes, scores, is_right = det(im)
@@ -267,15 +279,29 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45):
             matched[f, s] = box_s
             scores_arr[f, s] = sc_s
 
-        if mode == "fasam" and 0 in assigned and 1 in assigned:
-            bL, bR = assigned[0][1], assigned[1][1]
-            if box_iou(bL, bR) < 0.12 and min(assigned[0][2], assigned[1][2]) >= min_anchor_conf:
-                ms = det.masks([assigned[0][0], assigned[1][0]])
-                mL = cv2.resize(ms[0].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
-                mR = cv2.resize(ms[1].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
-                if mL.sum() >= 60 and mR.sum() >= 60:
-                    anchor_frames.append(f)
-                    anchor_masks.append(np.stack([mL, mR], axis=0))
+        if mode == "fasam":
+            got_pair_anchor = False
+            if 0 in assigned and 1 in assigned:
+                bL, bR = assigned[0][1], assigned[1][1]
+                if box_iou(bL, bR) < 0.12 and min(assigned[0][2], assigned[1][2]) >= min_anchor_conf:
+                    ms = det.masks([assigned[0][0], assigned[1][0]])
+                    mL = cv2.resize(ms[0].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
+                    mR = cv2.resize(ms[1].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
+                    if mL.sum() >= 60 and mR.sum() >= 60:
+                        anchor_frames.append(f)
+                        anchor_masks.append(np.stack([mL, mR], axis=0))
+                        anchor_valid.append([True, True])
+                        got_pair_anchor = True
+
+            # Record single-hand FAH masks while no clean 2-hand anchor has been found yet
+            if not anchor_frames and not got_pair_anchor and assigned:
+                cand_sides = [s for s in (0, 1) if s in assigned and assigned[s][2] >= min_anchor_conf]
+                if cand_sides:
+                    ms = det.masks([assigned[s][0] for s in cand_sides])
+                    for s, raw_m in zip(cand_sides, ms):
+                        m_s = cv2.resize(raw_m.astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
+                        if m_s.sum() >= 60:
+                            single_cands.setdefault(f, {})[s] = m_s
 
     dt = time.perf_counter() - t0
     if mode == "fah":
@@ -295,20 +321,65 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45):
         )
     else:
         raw_valid = np.isfinite(matched[..., 0])
+        fb_notes = []
+        rtm_pt_frames, rtm_pt_sides, rtm_pt_xy, rtm_pt_conf = [], [], [], []
+
+        if len(anchor_frames) == 0:
+            # Fallback 1: allow single-hand FAH mask anchors for whichever side(s) FAH segmented
+            for f in sorted(single_cands.keys()):
+                sides_f = single_cands[f]
+                m_pair = np.zeros((2, TH, TW), bool)
+                v_pair = [False, False]
+                for s, m_s in sides_f.items():
+                    m_pair[s] = m_s
+                    v_pair[s] = True
+                anchor_frames.append(f)
+                anchor_masks.append(m_pair)
+                anchor_valid.append(v_pair)
+            if anchor_frames:
+                av_tmp = np.asarray(anchor_valid, bool)
+                fb_notes.append(f"FB1_1hand(L={int(av_tmp[:, 0].sum())},R={int(av_tmp[:, 1].sum())})")
+
+            # Fallback 2: for any side completely missed by FAH anchors, add RTMPose wrist point prompts (conf >= 0.5)
+            av_check = np.asarray(anchor_valid, bool) if anchor_valid else np.zeros((0, 2), bool)
+            sx, sy = float(TW) / max(Wc, 1), float(TH) / max(Hc, 1)
+            for s in (0, 1):
+                if av_check[:, s].any():
+                    continue
+                cnt_s = 0
+                for f in range(n):
+                    if wr_conf[f, s] >= rtm_fallback_conf and np.isfinite(wr[f, s]).all():
+                        px, py = float(wr[f, s, 0]) * sx, float(wr[f, s, 1]) * sy
+                        if 0.0 <= px < TW and 0.0 <= py < TH:
+                            rtm_pt_frames.append(f)
+                            rtm_pt_sides.append(s)
+                            rtm_pt_xy.append([px, py])
+                            rtm_pt_conf.append(float(wr_conf[f, s]))
+                            cnt_s += 1
+                if cnt_s > 0:
+                    fb_notes.append(f"FB2_rtm_{'R' if s == 1 else 'L'}={cnt_s}")
+
         am = np.stack(anchor_masks, axis=0) if anchor_masks else np.zeros((0, 2, TH, TW), bool)
+        av = np.asarray(anchor_valid, bool) if anchor_valid else np.zeros((0, 2), bool)
         np.savez_compressed(
             cd / "fah_prompts.npz",
             anchor_frames=np.array(anchor_frames, np.int32),
             anchor_masks=am,
+            anchor_valid=av,
+            rtm_point_frames=np.array(rtm_pt_frames, np.int32),
+            rtm_point_sides=np.array(rtm_pt_sides, np.int32),
+            rtm_point_xy=np.asarray(rtm_pt_xy, np.float32).reshape(-1, 2),
+            rtm_point_conf=np.array(rtm_pt_conf, np.float32),
             raw_boxes=matched,
             raw_valid=raw_valid,
             scores=scores_arr,
             tracker_wh=np.array([TW, TH], np.int32),
             mode=np.array("fasam"),
         )
+        fb_str = (" | " + " ".join(fb_notes)) if fb_notes else ""
         print(
             f"[FAH M3b prompts] {cd.name}: {n}f in {dt:.1f}s | raw L={100 * raw_valid[:, 0].mean():.1f}% R={100 * raw_valid[:, 1].mean():.1f}% "
-            f"| clean anchors={len(anchor_frames)}",
+            f"| clean anchors={len(anchor_frames)}{fb_str}",
             flush=True,
         )
 

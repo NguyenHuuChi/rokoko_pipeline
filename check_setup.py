@@ -33,5 +33,7 @@ for f in (S.SAM2_LARGE, S.SAM3):
     print("ok     " if Path(f).is_file() else "absent ", f"{f} (only MODE=hand5 SEG=sam3)")
 print("ok     " if Path(S.FAH_DET).is_file() else "absent ", f"FAH weights {S.FAH_DET} (bash download_fah.sh; required for MODE=fasam|fah)")
 print("ok     " if (Path(S.FAH) / "fah/detector.py").is_file() else "absent ", f"FAH arch {Path(S.FAH) / 'fah/detector.py'} (bash download_fah.sh)")
+print("ok     " if (Path(S.FAH_WEIGHTS) / "fah/model.pt").is_file() else "absent ", f"FAH-L weights {Path(S.FAH_WEIGHTS) / 'fah/model.pt'} (bash download_fah.sh --pose; kitting FAH-L)")
+print("ok     " if Path(S.FAH_SAM3D).is_dir() else "absent ", f"FAH sam3d {S.FAH_SAM3D} (bash download_fah.sh --pose; kitting FAH-L)")
 print("all set" if not bad else f"{bad} missing")
 raise SystemExit(bool(bad))

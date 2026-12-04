@@ -22,9 +22,8 @@ from scipy.signal import savgol_filter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import settings                                                             # noqa: E402
-from arm2d_fit import observations                                          # noqa: E402
 
-torch.set_default_dtype(torch.float32)                                      # arm2d_fit sets float64 / cuda globally
+torch.set_default_dtype(torch.float32)
 torch.set_default_device("cpu")
 
 CFG = "configs/sam2.1/sam2.1_hiera_b+.yaml"
@@ -50,6 +49,7 @@ def model(ckpt):
 
 def prompts(cd, n):
     """Per frame None or (wearer points, hand points), (P, 2) in tracker pixels."""
+    from arm2d_fit import observations
     w, conf, e, _ = observations(cd, n)
     h = np.load(cd / "hands.npz")
     p2 = h["pass"] == 2
@@ -278,13 +278,37 @@ def smooth_boxes_from_masks(M, frame_wh, min_area_trk=40, win=5):
 
 
 def clip_masks_fasam(p, cd, wd):
-    """M3b: Track L (obj_id=1) and R (obj_id=2) masks across clip with SAM 2.1 prompted from fah_prompts.npz."""
+    """M3b: Track L (obj_id=1) and R (obj_id=2) masks across clip with SAM 2.1 prompted from fah_prompts.npz.
+
+    Supports Fallback 1 (1-hand FAH mask anchors via anchor_valid) and Fallback 2 (RTMPose wrist point prompts
+    for a side missed completely by FAH when conf >= 0.5).
+    """
     pz = np.load(cd / "fah_prompts.npz")
     anchor_frames = pz["anchor_frames"].astype(int)
     anchor_masks = pz["anchor_masks"]
+    anchor_valid = pz["anchor_valid"].astype(bool) if "anchor_valid" in pz else (
+        anchor_masks.any(axis=(2, 3)) if len(anchor_masks) else np.zeros((0, 2), bool)
+    )
     Wt, Ht = (int(x) for x in pz["tracker_wh"]) if "tracker_wh" in pz else (W, H)
     frame_to_idx = {int(f): idx for idx, f in enumerate(anchor_frames)}
     anchors = select_anchors(anchor_frames, min_step=15)
+
+    # Fallback 2: optional RTMPose wrist point prompts for any side missed by FAH
+    rtm_pts_selected = []  # list of (frame_idx, side, xy)
+    if "rtm_point_frames" in pz and len(pz["rtm_point_frames"]):
+        pt_frames = pz["rtm_point_frames"].astype(int)
+        pt_sides = pz["rtm_point_sides"].astype(int)
+        pt_xy = pz["rtm_point_xy"].astype(np.float32)
+        for s in (0, 1):
+            idxs = np.flatnonzero(pt_sides == s)
+            if not len(idxs):
+                continue
+            f_to_pt = {int(pt_frames[i]): pt_xy[i] for i in idxs}
+            sel_fs = select_anchors(sorted(f_to_pt.keys()), min_step=15)
+            for fp in sel_fs:
+                rtm_pts_selected.append((int(fp), int(s), f_to_pt[int(fp)]))
+
+    has_prompts = bool(anchors or rtm_pts_selected)
 
     cap = cv2.VideoCapture(str(cd / "clip.mp4"))
     Hc, Wc = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -295,27 +319,54 @@ def clip_masks_fasam(p, cd, wd):
         ok, im = cap.read()
         if not ok:
             break
-        if anchors:
+        if has_prompts:
             cv2.imwrite(str(wd / f"{n:05d}.jpg"), cv2.resize(im, (Wt, Ht), interpolation=cv2.INTER_AREA))
         n += 1
     cap.release()
 
     M = np.zeros((n, 2, Ht, Wt), bool)
-    if anchors and n > 0:
-        st = p.init_state(video_path=str(wd))
+    if has_prompts and n > 0:
+        low_vram = torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory < 10 * 1024**3)
+        st = p.init_state(video_path=str(wd), offload_video_to_cpu=low_vram)
+        first_by_oid: dict[int, int] = {}
+        all_prompt_frames = []
+
         for fa in anchors:
             idx = frame_to_idx[fa]
-            p.add_new_mask(st, frame_idx=fa, obj_id=1, mask=anchor_masks[idx, 0])
-            p.add_new_mask(st, frame_idx=fa, obj_id=2, mask=anchor_masks[idx, 1])
-        f0 = anchors[0]
-        for k, obj_ids, logits in p.propagate_in_video(st, start_frame_idx=f0, reverse=False):
-            for j, oid in enumerate(obj_ids):
-                M[k, int(oid) - 1] = (logits[j, 0] > 0).cpu().numpy()
-        if f0 > 0:
-            for k, obj_ids, logits in p.propagate_in_video(st, start_frame_idx=f0, reverse=True):
+            for s in (0, 1):
+                if anchor_valid[idx, s] and anchor_masks[idx, s].any():
+                    oid = s + 1
+                    p.add_new_mask(st, frame_idx=int(fa), obj_id=oid, mask=anchor_masks[idx, s])
+                    first_by_oid[oid] = min(first_by_oid.get(oid, int(fa)), int(fa))
+                    all_prompt_frames.append(int(fa))
+
+        for fp, s, xy in rtm_pts_selected:
+            oid = s + 1
+            p.add_new_points_or_box(
+                st,
+                frame_idx=int(fp),
+                obj_id=oid,
+                points=np.array([[float(xy[0]), float(xy[1])]], dtype=np.float32),
+                labels=np.array([1], dtype=np.int32),
+            )
+            first_by_oid[oid] = min(first_by_oid.get(oid, int(fp)), int(fp))
+            all_prompt_frames.append(int(fp))
+
+        if all_prompt_frames:
+            f0 = min(all_prompt_frames)
+            for k, obj_ids, logits in p.propagate_in_video(st, start_frame_idx=f0, reverse=False):
                 for j, oid in enumerate(obj_ids):
                     M[k, int(oid) - 1] = (logits[j, 0] > 0).cpu().numpy()
+            f_rev = max(first_by_oid.values())
+            if f_rev > 0:
+                for k, obj_ids, logits in p.propagate_in_video(st, start_frame_idx=f_rev, reverse=True):
+                    for j, oid in enumerate(obj_ids):
+                        oi = int(oid)
+                        if k < first_by_oid.get(oi, 0):
+                            M[k, oi - 1] = (logits[j, 0] > 0).cpu().numpy()
         p.reset_state(st)
+        del st
+        torch.cuda.empty_cache()
     shutil.rmtree(wd, ignore_errors=True)
     return M, (Wc, Hc), anchors, pz["scores"][:n]
 
@@ -327,7 +378,10 @@ def main():
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--name", default="masks", help="output CLIP_DIR/<name>.npz (keep masks.npz when comparing models)")
     a = ap.parse_args()
-    torch.autocast("cuda", dtype=torch.bfloat16).__enter__()
+    major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+    amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
+    print(f"[SAM2] device_cap={major}.x -> autocast dtype={amp_dtype}", flush=True)
+    torch.autocast("cuda", dtype=amp_dtype).__enter__()
     if a.mode == "fasam":
         p = build_sam2_video_predictor(CFG, a.ckpt or settings.SAM2_BASE)
         for cd in a.clips:
