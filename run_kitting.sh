@@ -6,7 +6,7 @@
 #   kitting_clips (10 fps, max_frame=240) -> hung5_detect --rtm-only -> fah_detect -> sam2_clipmask (masks.npz)
 #   -> fah_wrists (FAH-L) -> arm2d_filter (YOLO + SAM BBOX flagging & pose QC).
 # Usage:
-#   JOB=<slurm job id> bash run_kitting.sh SESSION_DIR [--mode fasam|fah] [--fps 10] [--max-frames 240] [--model fah-l] [--mesh none|mano] [--precision fp16|fp32] [--wrist fah|wilor] [--force]
+#   JOB=<slurm job id> bash run_kitting.sh SESSION_DIR [--mode fasam|fah] [--fps 10] [--max-frames 240] [--model fah-l] [--mesh none|mano] [--precision auto|bf16|fp32|fp16] [--wrist fah|wilor] [--force]
 set -euo pipefail
 
 MODE=${MODE:-fasam}
@@ -14,7 +14,7 @@ FPS=${FPS:-10}
 LEN=${LEN:-240}
 MODEL=${MODEL:-${FAH_MODEL:-fah-l}}
 MESH=${MESH:-none}
-PRECISION=${PRECISION:-${FAH_PRECISION:-fp16}}
+PRECISION=${PRECISION:-${FAH_PRECISION:-auto}}
 WRIST=${WRIST:-fah}
 FORCE=${FORCE:-0}
 CLIPS_DIR=${CLIPS_DIR:-}
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
     --model=*) MODEL=${1#*=}; shift ;;
     --mesh) MESH=${2:?--mesh requires none|mano}; shift 2 ;;
     --mesh=*) MESH=${1#*=}; shift ;;
-    --precision) PRECISION=${2:?--precision requires fp16|fp32}; shift 2 ;;
+    --precision) PRECISION=${2:?--precision requires auto|bf16|fp32|fp16}; shift 2 ;;
     --precision=*) PRECISION=${1#*=}; shift ;;
     --wrist) WRIST=${2:?--wrist requires fah|wilor}; shift 2 ;;
     --wrist=*) WRIST=${1#*=}; shift ;;

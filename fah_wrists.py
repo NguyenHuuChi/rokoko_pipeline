@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hand keypoints + 3D predictions using FAH-L (default) / FAH-S / FAH-H, mirroring wilor_wrists.py schema.
 
-    python fah_wrists.py CLIP_DIR [CLIP_DIR ...] [--model fah-l|fah-s|fah-h] [--mesh none|mano] [--precision fp16|fp32]
+    python fah_wrists.py CLIP_DIR [CLIP_DIR ...] [--model fah-l|fah-s|fah-h] [--mesh none|mano] [--precision auto|bf16|fp32|fp16]
 
 Reads CLIP_DIR/{clip.mp4, fah_boxes.npz} (and optional session/calibration.json for camera intrinsics K).
 Writes CLIP_DIR/fah_wrists.npz (plus CLIP_DIR/wilor_wrists.npz alias by default for FAH-feat compatibility):
@@ -200,11 +200,27 @@ def run_fah_clip(method, est, cd: Path, mesh_mode: str, model_label: str, write_
     if write_wilor_alias:
         np.savez_compressed(cd / "wilor_wrists.npz", **payload)
     med = float(np.median(lat_ms)) if lat_ms else 0.0
+    if lat_ms and int(pose_valid.sum()) == 0:
+        print(f"WARNING [{model_label}] {cd.name}: 0/{len(lat_ms)} finite predictions (check --precision / GPU arch)", flush=True)
     print(
         f"[{model_label}] {cd.name}: L={int(pose_valid[:, 0].sum())}/{f} R={int(pose_valid[:, 1].sum())}/{f} "
         f"(med={med:.1f} ms/crop)",
         flush=True,
     )
+
+
+def _resolve_dtype(precision: str, torch_mod) -> str:
+    """Choose numerically safe FAH backbone dtype (`float16` overflows ViT-L on Turing SM < 8)."""
+    if precision == "fp32":
+        return "float32"
+    if precision == "bf16":
+        return "bfloat16"
+    if precision == "fp16":
+        return "float16"
+    if torch_mod.cuda.is_available():
+        major = torch_mod.cuda.get_device_capability(0)[0]
+        return "bfloat16" if major >= 8 else "float32"
+    return "float32"
 
 
 def main() -> None:
@@ -213,7 +229,7 @@ def main() -> None:
     ap.add_argument("--model", choices=["fah-l", "fah", "fah-s", "fah-h"], default=settings.FAH_MODEL)
     ap.add_argument("--mode", choices=["fasam", "fah"], default="fasam", help="Kept for CLI parity with wilor_wrists.py")
     ap.add_argument("--mesh", choices=["none", "mano"], default="none")
-    ap.add_argument("--precision", choices=["fp16", "fp32"], default=settings.FAH_PRECISION)
+    ap.add_argument("--precision", choices=["auto", "bf16", "fp32", "fp16"], default=settings.FAH_PRECISION)
     ap.add_argument("--fah-repo", type=Path, default=Path(settings.FAH))
     ap.add_argument("--weights", type=Path, default=Path(settings.FAH_WEIGHTS))
     ap.add_argument("--sam3d", type=Path, default=Path(settings.FAH_SAM3D))
@@ -261,8 +277,10 @@ def main() -> None:
     kwargs["verify"] = False
     kwargs["cuda_graph"] = False
     kwargs["compile"] = False
-    kwargs["dtype"] = "float16" if a.precision == "fp16" else "float32"
+    kwargs["dtype"] = _resolve_dtype(a.precision, torch)
     kwargs["tf32"] = False
+    major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+    print(f"[{a.model}] device_cap={major}.x precision={a.precision} -> dtype={kwargs['dtype']}", flush=True)
 
     method = fah_method_mod.FAHMethod(**kwargs)
     est = method.est
