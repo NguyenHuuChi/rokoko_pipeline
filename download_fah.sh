@@ -95,9 +95,10 @@ if [ "$DO_WEIGHTS" -eq 1 ]; then
 
   if [ "$DO_POSE" -eq 1 ]; then
     echo "[FAH pose] Downloading $POSE_MODEL ($UPSTREAM_MODEL) + mesh_fitter from $HF_REPO -> $FAH_MODELS ..."
-    "$HF_BIN" download "$HF_REPO" \
-      --include "$UPSTREAM_MODEL/model.pt" "$UPSTREAM_MODEL/config.json" "shared/mesh_fitter.pt" \
-      --local-dir "$FAH_MODELS"
+    for pat in "$UPSTREAM_MODEL/model.pt" "$UPSTREAM_MODEL/config.json" "shared/mesh_fitter.pt"; do
+      "$HF_BIN" download "$HF_REPO" "$pat" --local-dir "$FAH_MODELS"
+      [ -s "$FAH_MODELS/$pat" ] || { echo "ERROR: missing weights at $FAH_MODELS/$pat" >&2; exit 1; }
+    done
     PY_RUN=
     for cand in "${PY_FAH:-}" "${PY_HANDSEG:-}" "${PY_WILOR:-}" python3; do
       [ -n "$cand" ] && "$cand" -c "import huggingface_hub" >/dev/null 2>&1 && { PY_RUN=$cand; break; }
