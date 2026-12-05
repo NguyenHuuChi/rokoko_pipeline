@@ -4,14 +4,16 @@
 #   sync_check, mcap_session, clean_mocap, prepare_mocap, camera_adapter, session_adapter, fit_rokoko, rokoko_cam, arm2d_fit.
 # Follows the FAH-feat downstream vision flow at fixed 10 fps and 240-frame clips:
 #   kitting_clips (10 fps, max_frame=240) -> hung5_detect --rtm-only -> fah_detect -> sam2_clipmask (masks.npz)
-#   -> fah_wrists (FAH-L) -> arm2d_filter (YOLO + SAM BBOX flagging & pose QC).
+#   -> bbox_flow_refine (Flower C1 strictly per sub-vid <=240f) -> fah_wrists (FAH-L) -> arm2d_filter (YOLO+SAM flags).
 # Usage:
-#   JOB=<slurm job id> bash run_kitting.sh SESSION_DIR [--mode fasam|fah] [--fps 10] [--max-frames 240] [--model fah-l] [--mesh none|mano] [--precision auto|bf16|fp32|fp16] [--wrist fah|wilor] [--force]
+#   JOB=<slurm job id> bash run_kitting.sh SESSION_DIR [--mode fasam|fah] [--fps 10] [--max-frames 240] [--refine flower|none] [--out-fps 30] [--model fah-l] [--mesh none|mano] [--precision auto|bf16|fp32|fp16] [--wrist fah|wilor] [--force]
 set -euo pipefail
 
 MODE=${MODE:-fasam}
 FPS=${FPS:-10}
 LEN=${LEN:-240}
+REFINE=${REFINE:-flower}
+OUT_FPS=${OUT_FPS:-30}
 MODEL=${MODEL:-${FAH_MODEL:-fah-l}}
 MESH=${MESH:-none}
 PRECISION=${PRECISION:-${FAH_PRECISION:-auto}}
@@ -29,6 +31,10 @@ while [ $# -gt 0 ]; do
     --fps=*) FPS=${1#*=}; shift ;;
     --max-frames|--len) LEN=${2:?--max-frames requires integer}; shift 2 ;;
     --max-frames=*|--len=*) LEN=${1#*=}; shift ;;
+    --refine) REFINE=${2:?--refine requires flower|none}; shift 2 ;;
+    --refine=*) REFINE=${1#*=}; shift ;;
+    --out-fps) OUT_FPS=${2:?--out-fps requires numeric value}; shift 2 ;;
+    --out-fps=*) OUT_FPS=${1#*=}; shift ;;
     --model) MODEL=${2:?--model requires fah-l|fah-s|fah-h}; shift 2 ;;
     --model=*) MODEL=${1#*=}; shift ;;
     --mesh) MESH=${2:?--mesh requires none|mano}; shift 2 ;;
@@ -63,6 +69,10 @@ esac
 case "$WRIST" in
   fah|wilor) ;;
   *) echo "unknown WRIST='$WRIST' (expected fah or wilor)" >&2; exit 2 ;;
+esac
+case "$REFINE" in
+  flower|none) ;;
+  *) echo "unknown REFINE='$REFINE' (expected flower or none)" >&2; exit 2 ;;
 esac
 
 JOB=${JOB:-}
@@ -143,13 +153,34 @@ done
 if [ "$MODE" = fasam ]; then
   todo=()
   for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/masks.npz" ] || [ ! -s "$c/fah_boxes.npz" ]; then todo+=("$c"); fi
+    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/masks.npz" ] || { [ ! -s "$c/fah_boxes.npz" ] && [ ! -s "$c/fah_boxes_orig.npz" ]; }; then
+      rm -f "$c/fah_boxes_orig.npz" "$c/fah_boxes_30fps.npz"
+      todo+=("$c")
+    fi
   done
   [ ${#todo[@]} -eq 0 ] || HF_HUB_OFFLINE=1 "${GPU[@]}" "$HPY" "$HERE/sam2_clipmask.py" --mode fasam --name masks "${todo[@]}" > "$O/masks.log" 2>&1
   for c in "${CL[@]}"; do
     [ -s "$c/masks.npz" ] || { echo "ERROR: missing $c/masks.npz after sam2_clipmask.py" >&2; exit 1; }
     [ -s "$c/fah_boxes.npz" ] || { echo "ERROR: missing $c/fah_boxes.npz after sam2_clipmask.py" >&2; exit 1; }
   done
+fi
+
+# 3b) Flower C1 (flower_lflow_global) BBOX refinement strictly within <= LEN (240) frames per sub-video
+if [ "$REFINE" = flower ]; then
+  todo=()
+  for c in "${CL[@]}"; do
+    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/fah_boxes_orig.npz" ]; then
+      rm -f "$c/fah_wrists.npz" "$c/wilor_wrists.npz"
+      todo+=("$c")
+    fi
+  done
+  if [ ${#todo[@]} -gt 0 ]; then
+    CC_OPT=()
+    if [ "$MODE" = fasam ]; then CC_OPT=(--use-masks-cc); fi
+    "$FILTER_PY" "$HERE/bbox_flow_refine.py" "${todo[@]}" \
+      --method flower_lflow_global --fps-in "$FPS" --fps-out "$OUT_FPS" --max-frames "$LEN" \
+      "${CC_OPT[@]}" --apply > "$O/bbox_refine.log" 2>&1
+  fi
 fi
 
 # 4) 2D/3D hand pose at 10 fps using FAH-L (or WiLoR if WRIST=wilor)
