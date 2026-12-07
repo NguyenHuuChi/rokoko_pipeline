@@ -47,6 +47,37 @@ def box_iou(a, b):
     return inter / ua if ua > 1e-6 else 0.0
 
 
+def box_iomin(a, b):
+    """Intersection divided by smaller box area (catches nested duplicate boxes where IoU looks tiny)."""
+    if a is None or b is None or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return 0.0
+    ix1, iy1 = max(float(a[0]), float(b[0])), max(float(a[1]), float(b[1]))
+    ix2, iy2 = min(float(a[2]), float(b[2])), min(float(a[3]), float(b[3]))
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
+    area_b = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+    mn = min(area_a, area_b)
+    return inter / mn if mn > 1e-6 else 0.0
+
+
+def _dedup_overlapping(boxes, scores, iomin_thr=0.70):
+    """Suppress lower-scoring detections overlapped >= iomin_thr by a higher-scoring box."""
+    m = len(boxes)
+    if m <= 1:
+        return list(range(m)), 0
+    order = sorted(range(m), key=lambda i: -float(scores[i]))
+    kept = []
+    for i in order:
+        if any(box_iomin(boxes[i], boxes[k]) >= iomin_thr for k in kept):
+            continue
+        kept.append(i)
+    kept.sort()
+    return kept, m - len(kept)
+
+
 def load_rtm_wrists_with_conf(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
     """Return (wr, wr_conf): wr (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing; wr_conf (n_frames, 2)."""
     wr = np.full((n_frames, 2, 2), np.nan, np.float32)
@@ -154,12 +185,39 @@ def load_detector(weights: Path, device: str, conf: float, iou: float, imgsz: in
 
 
 def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0):
-    """Assign frame detections to left (0) / right (1) tracks using RTMPose wrist + IoU + side score."""
-    m = len(boxes)
+    """Assign frame detections to left (0) / right (1) tracks using cross-class overlap dedup, RTMPose wrist, IoU, and YOLO side."""
+    kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
     assigned = {}
-    if m > 0:
-        cost = np.full((m, 2), 1e6, np.float64)
-        for i in range(m):
+    if len(kept) == 1:
+        i = kept[0]
+        b = boxes[i]
+        cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+        side_i = int(bool(is_right[i]))
+        pb_opp = prev_box[1 - side_i] if prev_age[1 - side_i] <= 5 else None
+        # Single-hand prompt: trust YOLO's L/R class unless it clearly continues an active opposite-side track.
+        cand_sides = (0, 1) if (pb_opp is not None and max(box_iou(b, pb_opp), box_iomin(b, pb_opp)) >= 0.30) else (side_i,)
+        best_s, best_cost = None, 1e5
+        for s in cand_sides:
+            has_wr = bool(np.isfinite(wr_f[s]).all())
+            d = float(np.hypot(cx - wr_f[s, 0], cy - wr_f[s, 1])) if has_wr else 0.0
+            pb = prev_box[s] if prev_age[s] <= 5 else None
+            iou = box_iou(b, pb) if pb is not None else 0.0
+            if len(cand_sides) == 2 and has_wr and d > 350.0 and iou < 0.05:
+                continue
+            c = (
+                (w1 * (d / 100.0) if has_wr else 0.0)
+                + (w2 * (1.0 - iou) if pb is not None else 0.0)
+                + (w3 if side_i != s else 0.0)
+            )
+            if c < best_cost:
+                best_cost, best_s = c, s
+        if best_s is not None:
+            assigned[int(best_s)] = (int(i), boxes[i].astype(np.float32), float(scores[i]))
+            prev_box[best_s] = boxes[i].copy()
+            prev_age[best_s] = 0
+    elif len(kept) >= 2:
+        cost = np.full((len(kept), 2), 1e6, np.float64)
+        for row, i in enumerate(kept):
             b = boxes[i]
             cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
             side_i = int(bool(is_right[i]))
@@ -170,14 +228,15 @@ def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2
                 iou = box_iou(b, pb) if pb is not None else 0.0
                 if has_wr and d > 350.0 and iou < 0.05:
                     continue
-                cost[i, s] = (
+                cost[row, s] = (
                     (w1 * (d / 100.0) if has_wr else 0.0)
                     + (w2 * (1.0 - iou) if pb is not None else 0.0)
                     + (w3 if side_i != s else 0.0)
                 )
         ri, ci = linear_sum_assignment(cost)
-        for i, s in zip(ri, ci):
-            if cost[i, s] < 1e5:
+        for row, s in zip(ri, ci):
+            if cost[row, s] < 1e5:
+                i = kept[row]
                 assigned[int(s)] = (int(i), boxes[i].astype(np.float32), float(scores[i]))
                 prev_box[s] = boxes[i].copy()
                 prev_age[s] = 0
@@ -271,9 +330,12 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
     anchor_frames, anchor_masks, anchor_valid = [], [], []
     # Single-hand FAH mask candidates for Fallback 1 when no 2-hand apart anchor exists
     single_cands: dict[int, dict[int, np.ndarray]] = {}
+    rej_overlap, rej_swapped, rej_rtm_on_other = 0, 0, 0
 
     for f, im in enumerate(frames):
         boxes, scores, is_right = det(im)
+        _, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
+        rej_overlap += n_drop_ov
         assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age)
         for s, (_, box_s, sc_s) in assigned.items():
             matched[f, s] = box_s
@@ -281,10 +343,15 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
 
         if mode == "fasam":
             got_pair_anchor = False
+            pair_swapped = False
             if 0 in assigned and 1 in assigned:
-                bL, bR = assigned[0][1], assigned[1][1]
-                if box_iou(bL, bR) < 0.12 and min(assigned[0][2], assigned[1][2]) >= min_anchor_conf:
-                    ms = det.masks([assigned[0][0], assigned[1][0]])
+                iL, bL, scL = assigned[0]
+                iR, bR, scR = assigned[1]
+                if bool(is_right[iL]) and not bool(is_right[iR]):
+                    pair_swapped = True
+                    rej_swapped += 1
+                elif box_iomin(bL, bR) < 0.12 and min(scL, scR) >= min_anchor_conf:
+                    ms = det.masks([iL, iR])
                     mL = cv2.resize(ms[0].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
                     mR = cv2.resize(ms[1].astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
                     if mL.sum() >= 60 and mR.sum() >= 60:
@@ -293,15 +360,15 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
                         anchor_valid.append([True, True])
                         got_pair_anchor = True
 
-            # Record single-hand FAH masks while no clean 2-hand anchor has been found yet
-            if not anchor_frames and not got_pair_anchor and assigned:
-                cand_sides = [s for s in (0, 1) if s in assigned and assigned[s][2] >= min_anchor_conf]
-                if cand_sides:
-                    ms = det.masks([assigned[s][0] for s in cand_sides])
-                    for s, raw_m in zip(cand_sides, ms):
-                        m_s = cv2.resize(raw_m.astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
-                        if m_s.sum() >= 60:
-                            single_cands.setdefault(f, {})[s] = m_s
+            # Record single-hand FAH masks while no clean 2-hand anchor has been found yet (trust YOLO L/R)
+            if not anchor_frames and not got_pair_anchor and not pair_swapped and len(assigned) == 1:
+                _, (idx_1, _, sc_1) = next(iter(assigned.items()))
+                if sc_1 >= min_anchor_conf:
+                    s_yolo = int(bool(is_right[idx_1]))
+                    raw_m = det.masks([idx_1])[0]
+                    m_s = cv2.resize(raw_m.astype(np.uint8), (TW, TH), interpolation=cv2.INTER_NEAREST) > 0
+                    if m_s.sum() >= 60:
+                        single_cands.setdefault(f, {})[s_yolo] = m_s
 
     dt = time.perf_counter() - t0
     if mode == "fah":
@@ -347,9 +414,16 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
                 if av_check[:, s].any():
                     continue
                 cnt_s = 0
+                other = 1 - s
                 for f in range(n):
                     if wr_conf[f, s] >= rtm_fallback_conf and np.isfinite(wr[f, s]).all():
-                        px, py = float(wr[f, s, 0]) * sx, float(wr[f, s, 1]) * sy
+                        wx, wy = float(wr[f, s, 0]), float(wr[f, s, 1])
+                        if np.isfinite(matched[f, other]).all():
+                            ox1, oy1, ox2, oy2 = matched[f, other]
+                            if ox1 <= wx <= ox2 and oy1 <= wy <= oy2:
+                                rej_rtm_on_other += 1
+                                continue
+                        px, py = wx * sx, wy * sy
                         if 0.0 <= px < TW and 0.0 <= py < TH:
                             rtm_pt_frames.append(f)
                             rtm_pt_sides.append(s)
@@ -379,7 +453,7 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
         fb_str = (" | " + " ".join(fb_notes)) if fb_notes else ""
         print(
             f"[FAH M3b prompts] {cd.name}: {n}f in {dt:.1f}s | raw L={100 * raw_valid[:, 0].mean():.1f}% R={100 * raw_valid[:, 1].mean():.1f}% "
-            f"| clean anchors={len(anchor_frames)}{fb_str}",
+            f"| clean anchors={len(anchor_frames)} | rejected overlap={rej_overlap} swapped={rej_swapped} rtm_on_other={rej_rtm_on_other}{fb_str}",
             flush=True,
         )
 

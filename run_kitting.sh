@@ -126,7 +126,7 @@ echo "$(basename "$SD"): ${#CL[@]} clips @ ${FPS}fps (max_frames=$LEN, mode=$MOD
 
 # 1) RTMPose whole-body keypoints (anchor & wrist priors, identical to FAH-feat)
 for c in "${CL[@]}"; do
-  if [ "$FORCE" -eq 1 ] || [ ! -s "$c/rtm_body.npz" ]; then
+  if [ "$FORCE" -eq 1 ] || [ ! -s "$c/rtm_body.npz" ] || [ "$c/clip.mp4" -nt "$c/rtm_body.npz" ]; then
     "${GPU[@]}" "$DPY" "$HERE/hung5_detect.py" "$c/clip.mp4" "$c" --rtm-only > "$c/detect.log" 2>&1
   fi
 done
@@ -135,17 +135,33 @@ done
 req=$([ "$MODE" = fah ] && echo "fah_boxes.npz" || echo "fah_prompts.npz")
 todo=()
 for c in "${CL[@]}"; do
-  if [ "$FORCE" -eq 1 ] || [ ! -s "$c/$req" ]; then todo+=("$c"); fi
+  if [ "$FORCE" -eq 1 ] || [ ! -s "$c/$req" ] || [ "$c/rtm_body.npz" -nt "$c/$req" ]; then todo+=("$c"); fi
 done
-[ ${#todo[@]} -eq 0 ] || TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$FAH_PY" "$HERE/fah_detect.py" --mode "$MODE" "${todo[@]}" > "$O/fah_detect.log" 2>&1
+if [ ${#todo[@]} -gt 0 ]; then
+  TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$FAH_PY" "$HERE/fah_detect.py" --mode "$MODE" "${todo[@]}" > "$O/fah_detect.log" 2>&1
+  for c in "${todo[@]}"; do
+    [ "$MODE" = fah ] && rm -f "$c/fah_wrists.npz" "$c/wilor_wrists.npz" || rm -f "$c/masks.npz" "$c/fah_boxes.npz" "$c/fah_wrists.npz" "$c/wilor_wrists.npz"
+  done
+fi
 
 # 3) SAM 2.1 propagation + ensure masks.npz is ALWAYS saved alongside fah_boxes.npz
 if [ "$MODE" = fasam ]; then
   todo=()
   for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/masks.npz" ] || [ ! -s "$c/fah_boxes.npz" ]; then todo+=("$c"); fi
+    wrong_mode=0
+    if [ -s "$c/fah_boxes.npz" ] && ! "$FILTER_PY" -c "import numpy as np,sys; z=np.load(sys.argv[1]); sys.exit(0 if str(z['mode'])=='fasam' else 1)" "$c/fah_boxes.npz" 2>/dev/null; then
+      wrong_mode=1
+    fi
+    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/masks.npz" ] || [ ! -s "$c/fah_boxes.npz" ] || [ "$c/fah_prompts.npz" -nt "$c/masks.npz" ] || [ "$c/fah_prompts.npz" -nt "$c/fah_boxes.npz" ] || [ "$wrong_mode" -eq 1 ]; then
+      todo+=("$c")
+    fi
   done
-  [ ${#todo[@]} -eq 0 ] || HF_HUB_OFFLINE=1 "${GPU[@]}" "$HPY" "$HERE/sam2_clipmask.py" --mode fasam --name masks "${todo[@]}" > "$O/masks.log" 2>&1
+  if [ ${#todo[@]} -gt 0 ]; then
+    HF_HUB_OFFLINE=1 "${GPU[@]}" "$HPY" "$HERE/sam2_clipmask.py" --mode fasam --name masks "${todo[@]}" > "$O/masks.log" 2>&1
+    for c in "${todo[@]}"; do
+      rm -f "$c/fah_wrists.npz" "$c/wilor_wrists.npz"
+    done
+  fi
   for c in "${CL[@]}"; do
     [ -s "$c/masks.npz" ] || { echo "ERROR: missing $c/masks.npz after sam2_clipmask.py" >&2; exit 1; }
     [ -s "$c/fah_boxes.npz" ] || { echo "ERROR: missing $c/fah_boxes.npz after sam2_clipmask.py" >&2; exit 1; }
@@ -156,13 +172,17 @@ fi
 if [ "$WRIST" = fah ]; then
   todo=()
   for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/fah_wrists.npz" ]; then todo+=("$c"); fi
+    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/fah_wrists.npz" ] || [ "$c/fah_boxes.npz" -nt "$c/fah_wrists.npz" ] || { [ "$MODE" = fasam ] && [ "$c/masks.npz" -nt "$c/fah_wrists.npz" ]; }; then
+      todo+=("$c")
+    fi
   done
   [ ${#todo[@]} -eq 0 ] || TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$FAH_POSE_PY" "$HERE/fah_wrists.py" --model "$MODEL" --mode "$MODE" --mesh "$MESH" --precision "$PRECISION" "${todo[@]}" > "$O/fah_wrists.log" 2>&1
 else
   todo=()
   for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/wilor_wrists.npz" ]; then todo+=("$c"); fi
+    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/wilor_wrists.npz" ] || [ "$c/fah_boxes.npz" -nt "$c/wilor_wrists.npz" ] || { [ "$MODE" = fasam ] && [ "$c/masks.npz" -nt "$c/wilor_wrists.npz" ]; }; then
+      todo+=("$c")
+    fi
   done
   [ ${#todo[@]} -eq 0 ] || TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$WPY" "$HERE/wilor_wrists.py" --mode "$MODE" "${todo[@]}" > "$O/wilor.log" 2>&1
 fi

@@ -228,12 +228,124 @@ def select_anchors(apart_idx, min_step=15):
     return sorted(set(anchors))
 
 
+def resolve_lr_overlap(M, seed=0):
+    """Deduplicate SAM 2 L/R masks where one hand overlaps >= 50% of a connected component; modifies M in-place -> lost (n, 2)."""
+    n, _, Ht, Wt = M.shape
+    lost = np.zeros((n, 2), bool)
+    if n == 0:
+        return lost
+
+    seed = max(0, min(int(seed), n - 1))
+    order = [(f, f - 1 if f > 0 else None) for f in range(seed, n)] + [
+        (f, f + 1 if f + 1 < n else None) for f in range(seed - 1, -1, -1)
+    ]
+
+    for f, adj in order:
+        ov = M[f, 0] & M[f, 1]
+        if not ov.any():
+            continue
+        _, ccL = cv2.connectedComponents(M[f, 0].astype(np.uint8))
+        _, ccR = cv2.connectedComponents(M[f, 1].astype(np.uint8))
+        nOv, ccOv = cv2.connectedComponents(ov.astype(np.uint8))
+
+        for k in range(1, nOv):
+            pk = ccOv == k
+            aOv = int(pk.sum())
+            if aOv == 0:
+                continue
+
+            l_labs = [int(x) for x in np.unique(ccL[pk]) if x > 0]
+            r_labs = [int(x) for x in np.unique(ccR[pk]) if x > 0]
+            if not l_labs or not r_labs:
+                continue
+
+            cL_mask = np.isin(ccL, l_labs)
+            cR_mask = np.isin(ccR, r_labs)
+            aL, aR = int(cL_mask.sum()), int(cR_mask.sum())
+            if aOv < 0.50 * aL and aOv < 0.50 * aR:
+                continue
+
+            winner = None
+            ref_f = adj
+            if ref_f is None and n > 1:
+                ref_f = f + 1 if f == 0 else f - 1
+            if ref_f is not None:
+                hL = int((M[ref_f, 0] & ~M[ref_f, 1] & pk).sum())
+                hR = int((M[ref_f, 1] & ~M[ref_f, 0] & pk).sum())
+                if max(hL, hR) > 0:
+                    if hL > 1.2 * hR:
+                        winner = 0
+                    elif hR > 1.2 * hL:
+                        winner = 1
+
+            if winner is None:
+                if aL >= 1.2 * aR:
+                    winner = 0
+                elif aR >= 1.2 * aL:
+                    winner = 1
+
+            if winner == 0:
+                drop_mask = cR_mask if aOv >= 0.85 * aR else pk
+                M[f, 1, drop_mask] = False
+                lost[f, 1] = True
+            elif winner == 1:
+                drop_mask = cL_mask if aOv >= 0.85 * aL else pk
+                M[f, 0, drop_mask] = False
+                lost[f, 0] = True
+            else:
+                M[f, 0, cL_mask if aOv >= 0.85 * aL else pk] = False
+                M[f, 1, cR_mask if aOv >= 0.85 * aR else pk] = False
+                lost[f, 0] = True
+                lost[f, 1] = True
+
+    return lost
+
+
+def drop_stray_pieces(m):
+    """Drop distant stray blobs while keeping nearby occluded finger/palm pieces."""
+    if not m.any():
+        return m.copy(), False
+    num, cc, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if num <= 2:
+        return m.copy(), False
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    main_lbl = int(np.argmax(areas)) + 1
+    main_span = max(int(stats[main_lbl, cv2.CC_STAT_WIDTH]), int(stats[main_lbl, cv2.CC_STAT_HEIGHT]))
+    dist = cv2.distanceTransform((cc != main_lbl).astype(np.uint8), cv2.DIST_L2, 5)
+    max_gap = max(70.0, 0.70 * float(main_span))
+    out = m.copy()
+    dropped = False
+    for k in range(1, num):
+        if k == main_lbl:
+            continue
+        if float(dist[cc == k].min()) > max_gap:
+            out[cc == k] = False
+            dropped = True
+    return out, dropped
+
+
+def clean_fasam_masks(M, seed=0):
+    """Clean L/R duplicate overlap and stray pieces on M (n, 2, H, W) in-place -> (lr_fixed, stray_dropped)."""
+    lf = resolve_lr_overlap(M, seed=seed)
+    n = len(M)
+    sd = np.zeros((n, 2), bool)
+    for f in range(n):
+        for s in (0, 1):
+            if M[f, s].any():
+                m2, dr = drop_stray_pieces(M[f, s])
+                if dr:
+                    M[f, s] = m2
+                    sd[f, s] = True
+    return lf, sd
+
+
 def smooth_boxes_from_masks(M, frame_wh, min_area_trk=40, win=5):
-    """M: (n, 2, Ht, Wt) bool -> (n, 2, 4) SavGol-smoothed full-res square boxes, plus valid (n, 2)."""
+    """M: (n, 2, Ht, Wt) bool -> (n, 2, 4) SavGol-smoothed full-res square boxes, raw_valid (n, 2), guard (n, 2)."""
     n, _, Ht, Wt = M.shape
     Wc, Hc = frame_wh
     sx, sy = float(Wc) / Wt, float(Hc) / Ht
-    cxs = np.full((n, 2, 3), np.nan, np.float64)
+    raw_cxs = np.full((n, 2, 3), np.nan, np.float64)
+    raw_rect = np.full((n, 2, 4), np.nan, np.float64)
     raw_valid = np.zeros((n, 2), bool)
     for f in range(n):
         for s in (0, 1):
@@ -243,10 +355,12 @@ def smooth_boxes_from_masks(M, frame_wh, min_area_trk=40, win=5):
             raw_valid[f, s] = True
             x1, x2 = float(xs.min()) * sx, (float(xs.max()) + 1.0) * sx
             y1, y2 = float(ys.min()) * sy, (float(ys.max()) + 1.0) * sy
-            cxs[f, s, 0] = 0.5 * (x1 + x2)
-            cxs[f, s, 1] = 0.5 * (y1 + y2)
-            cxs[f, s, 2] = max(x2 - x1, y2 - y1)
+            raw_rect[f, s] = [x1, y1, x2, y2]
+            raw_cxs[f, s, 0] = 0.5 * (x1 + x2)
+            raw_cxs[f, s, 1] = 0.5 * (y1 + y2)
+            raw_cxs[f, s, 2] = max(x2 - x1, y2 - y1)
 
+    cxs = raw_cxs.copy()
     for s in (0, 1):
         ok = np.isfinite(cxs[:, s, 0])
         f_idx = 0
@@ -254,8 +368,13 @@ def smooth_boxes_from_masks(M, frame_wh, min_area_trk=40, win=5):
             if not ok[f_idx]:
                 f_idx += 1
                 continue
-            j_idx = f_idx
+            j_idx = f_idx + 1
             while j_idx < n and ok[j_idx]:
+                step = float(np.hypot(raw_cxs[j_idx, s, 0] - raw_cxs[j_idx - 1, s, 0], raw_cxs[j_idx, s, 1] - raw_cxs[j_idx - 1, s, 1]))
+                ref_sz = max(float(raw_cxs[j_idx - 1, s, 2]), float(raw_cxs[j_idx, s, 2]), 20.0)
+                sz_ratio = abs(float(raw_cxs[j_idx, s, 2]) - float(raw_cxs[j_idx - 1, s, 2])) / ref_sz
+                if step > 0.50 * ref_sz or sz_ratio > 0.45:
+                    break
                 j_idx += 1
             seg = j_idx - f_idx
             if seg >= win:
@@ -266,15 +385,33 @@ def smooth_boxes_from_masks(M, frame_wh, min_area_trk=40, win=5):
                     cxs[f_idx:j_idx, s, d_i] = savgol_filter(cxs[f_idx:j_idx, s, d_i], window_length=3, polyorder=1)
             f_idx = j_idx
 
+    raw_boxes = np.full((n, 2, 4), np.nan, np.float32)
     boxes = np.full((n, 2, 4), np.nan, np.float32)
+    guard = np.zeros((n, 2), bool)
     for s in (0, 1):
         ok = np.isfinite(cxs[:, s, 0])
+        rsz = np.maximum(raw_cxs[ok, s, 2], 20.0)
+        raw_boxes[ok, s, 0] = raw_cxs[ok, s, 0] - 0.5 * rsz
+        raw_boxes[ok, s, 1] = raw_cxs[ok, s, 1] - 0.5 * rsz
+        raw_boxes[ok, s, 2] = raw_cxs[ok, s, 0] + 0.5 * rsz
+        raw_boxes[ok, s, 3] = raw_cxs[ok, s, 1] + 0.5 * rsz
+
         sz = np.maximum(cxs[ok, s, 2], 20.0)
         boxes[ok, s, 0] = cxs[ok, s, 0] - 0.5 * sz
         boxes[ok, s, 1] = cxs[ok, s, 1] - 0.5 * sz
         boxes[ok, s, 2] = cxs[ok, s, 0] + 0.5 * sz
         boxes[ok, s, 3] = cxs[ok, s, 1] + 0.5 * sz
-    return boxes, raw_valid
+
+        for f in np.flatnonzero(raw_valid[:, s]):
+            rx1, ry1, rx2, ry2 = raw_rect[f, s]
+            b = boxes[f, s]
+            iw = max(0.0, min(float(b[2]), rx2) - max(float(b[0]), rx1))
+            ih = max(0.0, min(float(b[3]), ry2) - max(float(b[1]), ry1))
+            cov = (iw * ih) / max((rx2 - rx1) * (ry2 - ry1), 1e-6)
+            if cov < 0.90:
+                boxes[f, s] = raw_boxes[f, s]
+                guard[f, s] = True
+    return boxes, raw_valid, guard
 
 
 def clip_masks_fasam(p, cd, wd):
@@ -386,7 +523,9 @@ def main():
         p = build_sam2_video_predictor(CFG, a.ckpt or settings.SAM2_BASE)
         for cd in a.clips:
             M, (Wc, Hc), anchors, raw_scores = clip_masks_fasam(p, cd, cd / "frames_tmp")
-            sm_boxes, valid = smooth_boxes_from_masks(M, (Wc, Hc))
+            seed = int(anchors[0]) if len(anchors) else 0
+            lf, sd = clean_fasam_masks(M, seed=seed)
+            sm_boxes, valid, guard = smooth_boxes_from_masks(M, (Wc, Hc))
             np.savez_compressed(
                 cd / "fah_boxes.npz",
                 boxes=sm_boxes,
@@ -394,6 +533,9 @@ def main():
                 fill_valid=valid,
                 scores=np.where(valid, np.where(np.isfinite(raw_scores), raw_scores, np.float32(1.0)), np.float32(np.nan)),
                 anchors=np.array(anchors, np.int32),
+                lr_fixed=lf,
+                stray_dropped=sd,
+                box_guard=guard,
                 mode=np.array("fasam"),
             )
             q = lambda m: cv2.resize(m.astype(np.uint8), (Wc // 4, Hc // 4), interpolation=cv2.INTER_NEAREST) > 0
@@ -403,7 +545,8 @@ def main():
             np.savez_compressed(cd / f"{a.name}.npz", hand=hand, hand_lr=hand_lr, wearer=wearer)
             print(
                 cd.name,
-                f"[M3b fasam] anchors={len(anchors)} | L={100 * valid[:, 0].mean():.1f}% R={100 * valid[:, 1].mean():.1f}%",
+                f"[M3b fasam] anchors={len(anchors)} | L={100 * valid[:, 0].mean():.1f}% R={100 * valid[:, 1].mean():.1f}% "
+                f"| L/R fixed={int(lf.any(1).sum())} stray dropped={int(sd.any(1).sum())} box guard={int(guard.any(1).sum())}",
                 flush=True,
             )
     else:
