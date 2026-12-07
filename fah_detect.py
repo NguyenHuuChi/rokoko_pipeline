@@ -4,7 +4,7 @@
     python fah_detect.py CLIP_DIR [CLIP_DIR ...] [--mode fasam|fah] [--weights PATH]
 
 Reads CLIP_DIR/{clip.mp4, rtm_body.npz}:
-  fasam  (default, M3b) saves CLIP_DIR/fah_prompts.npz with apart L/R segmentation anchor masks (768x576) for sam2_clipmask.py
+  fasam  (default, M3b) saves CLIP_DIR/fah_prompts.npz with apart L/R segmentation anchor masks (640x480) for sam2_clipmask.py
   fah    (M3a) locks L/R boxes with RTMPose + IoU, fills short gaps (<= 3 frames), SavGol-smooths -> CLIP_DIR/fah_boxes.npz
 """
 import argparse
@@ -79,30 +79,6 @@ def _dedup_overlapping(boxes, scores, iomin_thr=0.70):
     return kept, m - len(kept)
 
 
-def load_rtm_wrists_with_conf(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
-    """Return (wr, wr_conf): wr (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing; wr_conf (n_frames, 2)."""
-    wr = np.full((n_frames, 2, 2), np.nan, np.float32)
-    wr_conf = np.zeros((n_frames, 2), np.float32)
-    if not rtm_path.is_file():
-        return wr, wr_conf
-    z = np.load(rtm_path)
-    fr = z["frame"].astype(int)
-    k = (fr >= 0) & (fr < n_frames)
-    fr = fr[k]
-    kp = z["kp"][k][:, 9:11].astype(np.float32)
-    raw_cf = z["conf"][k][:, 9:11].astype(np.float32)
-    cf = raw_cf >= min_conf
-    wr[fr] = np.where(cf[..., None], kp, np.nan)
-    wr_conf[fr] = raw_cf
-    return wr, wr_conf
-
-
-def load_rtm_wrists(rtm_path: Path, n_frames: int, min_conf: float = 0.3):
-    """Return (n_frames, 2, 2) left/right RTMPose wrist px (COCO 9, 10), nan if missing."""
-    wr, _ = load_rtm_wrists_with_conf(rtm_path, n_frames, min_conf=min_conf)
-    return wr
-
-
 class _UltralyticsDetector:
     """Fallback adapter when third_party/FAH is not cloned locally, matching WiLoRHandDetector's API."""
 
@@ -133,23 +109,16 @@ class _UltralyticsDetector:
         boxes = det.boxes.xyxy.cpu().numpy().astype(np.float32) if len(det.boxes) else np.zeros((0, 4), np.float32)
         scores = det.boxes.conf.cpu().numpy().astype(np.float32) if len(det.boxes) else np.zeros((0,), np.float32)
         is_right = det.boxes.cls.cpu().numpy().astype(bool) if len(det.boxes) else np.zeros((0,), bool)
-        if self.seg:
-            if getattr(det, "masks", None) is not None and det.masks is not None and len(det.masks.data):
-                m = det.masks.data.cpu().numpy() > 0.5
-            else:
-                m = np.zeros((len(boxes), *img_bgr.shape[:2]), bool)
-                for k, b in enumerate(boxes):
-                    x0, y0, x1, y1 = np.clip(np.round(b).astype(int), 0, [img_bgr.shape[1], img_bgr.shape[0], img_bgr.shape[1], img_bgr.shape[0]])
-                    if x1 > x0 and y1 > y0:
-                        m[k, y0:y1, x0:x1] = True
-            self._last = (boxes, m, img_bgr.shape[:2])
+        if self.seg and getattr(det, "masks", None) is not None and len(det.masks.data):
+            m = det.masks.data.cpu().numpy() > 0.5
         else:
-            m = np.zeros((len(boxes), *img_bgr.shape[:2]), bool)
+            H_im, W_im = img_bgr.shape[:2]
+            m = np.zeros((len(boxes), H_im, W_im), bool)
             for k, b in enumerate(boxes):
-                x0, y0, x1, y1 = np.clip(np.round(b).astype(int), 0, [img_bgr.shape[1], img_bgr.shape[0], img_bgr.shape[1], img_bgr.shape[0]])
+                x0, y0, x1, y1 = np.clip(np.round(b).astype(int), 0, [W_im, H_im, W_im, H_im])
                 if x1 > x0 and y1 > y0:
                     m[k, y0:y1, x0:x1] = True
-            self._last = (boxes, m, img_bgr.shape[:2])
+        self._last = (boxes, m, img_bgr.shape[:2])
         return boxes, scores, is_right
 
     def masks(self, keep=None):
@@ -185,9 +154,10 @@ def load_detector(weights: Path, device: str, conf: float, iou: float, imgsz: in
     return _UltralyticsDetector(weights.resolve(), device=device, conf=conf, iou=iou, imgsz=imgsz)
 
 
-def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0, frame_h=1440):
+def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0, frame_h=1440, kept=None):
     """Assign frame detections to left (0) / right (1) tracks with Hole-B evidence gate (wrist <= 350px, prev box, or bottom 12%)."""
-    kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
+    if kept is None:
+        kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
     assigned = {}
 
     def _pair_cost(b, side_i, s):
@@ -199,9 +169,7 @@ def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2
         ev_wrist = has_wr and d <= 350.0
         ev_prev = pb is not None and iou >= 0.05
         ev_bottom = float(b[3]) >= 0.88 * float(frame_h)
-        if not (ev_wrist or ev_prev or ev_bottom):
-            return None
-        if has_wr and d > 350.0 and not ev_prev:
+        if not (ev_prev or ev_wrist or (not has_wr and ev_bottom)):
             return None
         return (
             (w1 * (d / 100.0) if has_wr else 0.0)
@@ -334,9 +302,9 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
 
     for f, im in enumerate(frames):
         boxes, scores, is_right = det(im)
-        _, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
+        kept, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
         rej_overlap += n_drop_ov
-        assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age, frame_h=Hc)
+        assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age, frame_h=Hc, kept=kept)
         for s, (_, box_s, sc_s) in assigned.items():
             matched[f, s] = box_s
             scores_arr[f, s] = sc_s

@@ -76,39 +76,30 @@ DPY=${PY_DETECT:-python3}
 HPY=${PY_HANDSEG:-python3}
 WPY=${PY_WILOR:-python3}
 
-FAH_PY=$DPY
-if [ ! -f "$HERE/third_party/FAH/fah/detector.py" ] || ! "$DPY" -c "import torch, torchvision, scipy, cv2" 2>/dev/null; then
-  for cand in "$WPY" "$HPY" python3; do
-    if "$cand" -c "import torch, torchvision, scipy, cv2" 2>/dev/null; then
-      FAH_PY=$cand; break
+pick_py() {
+  local imports=$1; shift
+  for cand in "$@"; do
+    if [ -n "$cand" ] && "$cand" -c "import $imports" 2>/dev/null; then
+      echo "$cand"; return 0
     fi
   done
+  return 1
+}
+
+FAH_PY=$DPY
+if [ ! -f "$HERE/third_party/FAH/fah/detector.py" ] || ! "$DPY" -c "import torch, torchvision, scipy, cv2" 2>/dev/null; then
+  FAH_PY=$(pick_py "torch, torchvision, scipy, cv2" "$WPY" "$HPY" python3) || FAH_PY=$DPY
 fi
 
 FAH_POSE_PY=${PY_FAH:-}
 if [ -z "$FAH_POSE_PY" ]; then
-  for cand in "$HPY" "$WPY" "$DPY" python3; do
-    if "$cand" -c "import torch, torchvision, timm, omegaconf, einops, yacs, roma" 2>/dev/null; then
-      FAH_POSE_PY=$cand; break
-    fi
-  done
-  if [ -z "$FAH_POSE_PY" ]; then
-    for cand in "$HPY" "$WPY" "$DPY" python3; do
-      if "$cand" -c "import torch, torchvision, timm, einops" 2>/dev/null; then
-        FAH_POSE_PY=$cand; break
-      fi
-    done
-  fi
-  [ -n "$FAH_POSE_PY" ] || FAH_POSE_PY=$HPY
+  FAH_POSE_PY=$(pick_py "torch, torchvision, timm, omegaconf, einops, yacs, roma" "$HPY" "$WPY" "$DPY" python3) \
+    || FAH_POSE_PY=$(pick_py "torch, torchvision, timm, einops" "$HPY" "$WPY" "$DPY" python3) \
+    || FAH_POSE_PY=$HPY
 fi
 
-FILTER_PY=
-for cand in "$HPY" "${PY_PIPELINE:-}" "$DPY" "$WPY" python3; do
-  if [ -n "$cand" ] && "$cand" -c "import numpy, pandas, scipy, cv2" 2>/dev/null; then
-    FILTER_PY=$cand; break
-  fi
-done
-[ -n "$FILTER_PY" ] || { echo "no Python with numpy/pandas/scipy/cv2 found" >&2; exit 1; }
+FILTER_PY=$(pick_py "numpy, pandas, scipy, cv2" "$HPY" "${PY_PIPELINE:-}" "$DPY" "$WPY" python3) \
+  || { echo "no Python with numpy/pandas/scipy/cv2 found" >&2; exit 1; }
 
 GPU=(); [ -z "$JOB" ] || GPU=(srun --overlap --jobid "$JOB" --export=ALL)
 FPS_TAG=$("$FILTER_PY" -c "f=float('$FPS'); print(int(round(f)) if abs(f-round(f))<1e-3 else f)")
@@ -169,22 +160,19 @@ if [ "$MODE" = fasam ]; then
 fi
 
 # 4) 2D/3D hand pose at 10 fps using FAH-L (or WiLoR if WRIST=wilor)
-if [ "$WRIST" = fah ]; then
-  todo=()
-  for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/fah_wrists.npz" ] || [ "$c/fah_boxes.npz" -nt "$c/fah_wrists.npz" ] || { [ "$MODE" = fasam ] && [ "$c/masks.npz" -nt "$c/fah_wrists.npz" ]; }; then
-      todo+=("$c")
-    fi
-  done
-  [ ${#todo[@]} -eq 0 ] || TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$FAH_POSE_PY" "$HERE/fah_wrists.py" --model "$MODEL" --mode "$MODE" --mesh "$MESH" --precision "$PRECISION" "${todo[@]}" > "$O/fah_wrists.log" 2>&1
-else
-  todo=()
-  for c in "${CL[@]}"; do
-    if [ "$FORCE" -eq 1 ] || [ ! -s "$c/wilor_wrists.npz" ] || [ "$c/fah_boxes.npz" -nt "$c/wilor_wrists.npz" ] || { [ "$MODE" = fasam ] && [ "$c/masks.npz" -nt "$c/wilor_wrists.npz" ]; }; then
-      todo+=("$c")
-    fi
-  done
-  [ ${#todo[@]} -eq 0 ] || TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$WPY" "$HERE/wilor_wrists.py" --mode "$MODE" "${todo[@]}" > "$O/wilor.log" 2>&1
+w_out=$([ "$WRIST" = fah ] && echo "fah_wrists.npz" || echo "wilor_wrists.npz")
+todo=()
+for c in "${CL[@]}"; do
+  if [ "$FORCE" -eq 1 ] || [ ! -s "$c/$w_out" ] || [ "$c/fah_boxes.npz" -nt "$c/$w_out" ] || { [ "$MODE" = fasam ] && [ "$c/masks.npz" -nt "$c/$w_out" ]; }; then
+    todo+=("$c")
+  fi
+done
+if [ ${#todo[@]} -gt 0 ]; then
+  if [ "$WRIST" = fah ]; then
+    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$FAH_POSE_PY" "$HERE/fah_wrists.py" --model "$MODEL" --mode "$MODE" --mesh "$MESH" --precision "$PRECISION" "${todo[@]}" > "$O/fah_wrists.log" 2>&1
+  else
+    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 "${GPU[@]}" "$WPY" "$HERE/wilor_wrists.py" --mode "$MODE" "${todo[@]}" > "$O/wilor.log" 2>&1
+  fi
 fi
 
 # 5) BBOX anomaly flagging (post-YOLO + post-SAM) & pose QC (Rokoko arm fit skipped cleanly)

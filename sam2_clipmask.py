@@ -301,8 +301,11 @@ def resolve_lr_overlap(M, seed=0):
     return lost
 
 
-def drop_stray_pieces(m):
-    """Drop distant stray blobs while keeping nearby occluded finger/palm pieces."""
+def drop_stray_pieces(m, ref=None):
+    """Drop distant stray blobs while keeping nearby occluded finger/palm pieces.
+    ref: this side's YOLO box this frame (tracker px, xyxy) or None. When it agrees with the main piece (overlap >= 50%
+    of the smaller box), a secondary piece must also lie >= 50% inside ref grown by 10% (drops cuff/forearm/other-glove
+    bleed next to the hand that widens the box)."""
     if not m.any():
         return m.copy(), False
     num, cc, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
@@ -313,26 +316,42 @@ def drop_stray_pieces(m):
     main_span = max(int(stats[main_lbl, cv2.CC_STAT_WIDTH]), int(stats[main_lbl, cv2.CC_STAT_HEIGHT]))
     dist = cv2.distanceTransform((cc != main_lbl).astype(np.uint8), cv2.DIST_L2, 5)
     max_gap = max(70.0, 0.70 * float(main_span))
+    rb = None
+    if ref is not None and np.isfinite(ref).all():
+        x, y, w, h = (float(v) for v in stats[main_lbl, :4])
+        iw = max(0.0, min(x + w, float(ref[2])) - max(x, float(ref[0])))
+        ih = max(0.0, min(y + h, float(ref[3])) - max(y, float(ref[1])))
+        small = min(w * h, max(0.0, float(ref[2] - ref[0])) * max(0.0, float(ref[3] - ref[1])))
+        if small > 0 and iw * ih / small >= 0.5:
+            pad = 0.10 * max(float(ref[2] - ref[0]), float(ref[3] - ref[1]))
+            rb = (float(ref[0]) - pad, float(ref[1]) - pad, float(ref[2]) + pad, float(ref[3]) + pad)
     out = m.copy()
     dropped = False
     for k in range(1, num):
         if k == main_lbl:
             continue
-        if float(dist[cc == k].min()) > max_gap:
-            out[cc == k] = False
+        piece = cc == k
+        drop = float(dist[piece].min()) > max_gap
+        if not drop and rb is not None:
+            ys, xs = np.nonzero(piece)
+            inside = (xs >= rb[0]) & (xs < rb[2]) & (ys >= rb[1]) & (ys < rb[3])
+            drop = float(inside.mean()) < 0.5
+        if drop:
+            out[piece] = False
             dropped = True
     return out, dropped
 
 
-def clean_fasam_masks(M, seed=0):
-    """Clean L/R duplicate overlap and stray pieces on M (n, 2, H, W) in-place -> (lr_fixed, stray_dropped)."""
+def clean_fasam_masks(M, seed=0, ref_boxes=None):
+    """Clean L/R duplicate overlap and stray pieces on M (n, 2, H, W) in-place -> (lr_fixed, stray_dropped).
+    ref_boxes: (n, 2, 4) YOLO boxes per side in tracker px (nan where none), see drop_stray_pieces."""
     lf = resolve_lr_overlap(M, seed=seed)
     n = len(M)
     sd = np.zeros((n, 2), bool)
     for f in range(n):
         for s in (0, 1):
             if M[f, s].any():
-                m2, dr = drop_stray_pieces(M[f, s])
+                m2, dr = drop_stray_pieces(M[f, s], None if ref_boxes is None else ref_boxes[f, s])
                 if dr:
                     M[f, s] = m2
                     sd[f, s] = True
@@ -420,30 +439,31 @@ def clip_masks_fasam(p, cd, wd):
     Supports Fallback 1 (1-hand FAH mask anchors via anchor_valid) and Fallback 2 (RTMPose wrist point prompts
     for a side missed completely by FAH when conf >= 0.5).
     """
-    pz = np.load(cd / "fah_prompts.npz")
-    anchor_frames = pz["anchor_frames"].astype(int)
-    anchor_masks = pz["anchor_masks"]
-    anchor_valid = pz["anchor_valid"].astype(bool) if "anchor_valid" in pz else (
-        anchor_masks.any(axis=(2, 3)) if len(anchor_masks) else np.zeros((0, 2), bool)
-    )
-    Wt, Ht = (int(x) for x in pz["tracker_wh"]) if "tracker_wh" in pz else (W, H)
+    with np.load(cd / "fah_prompts.npz") as pz:
+        anchor_frames = pz["anchor_frames"].astype(int)
+        anchor_masks = pz["anchor_masks"].copy()
+        anchor_valid = pz["anchor_valid"].astype(bool) if "anchor_valid" in pz else (
+            anchor_masks.any(axis=(2, 3)) if len(anchor_masks) else np.zeros((0, 2), bool)
+        )
+        Wt, Ht = (int(x) for x in pz["tracker_wh"]) if "tracker_wh" in pz else (W, H)
+        pz_scores = pz["scores"].copy()
+        pz_raw_boxes = pz["raw_boxes"].copy() if "raw_boxes" in pz else None
+        # Fallback 2: optional RTMPose wrist point prompts for any side missed by FAH
+        rtm_pts_selected = []  # list of (frame_idx, side, xy)
+        if "rtm_point_frames" in pz and len(pz["rtm_point_frames"]):
+            pt_frames = pz["rtm_point_frames"].astype(int)
+            pt_sides = pz["rtm_point_sides"].astype(int)
+            pt_xy = pz["rtm_point_xy"].astype(np.float32)
+            for s in (0, 1):
+                idxs = np.flatnonzero(pt_sides == s)
+                if not len(idxs):
+                    continue
+                f_to_pt = {int(pt_frames[i]): pt_xy[i] for i in idxs}
+                sel_fs = select_anchors(sorted(f_to_pt.keys()), min_step=15)
+                for fp in sel_fs:
+                    rtm_pts_selected.append((int(fp), int(s), f_to_pt[int(fp)]))
     frame_to_idx = {int(f): idx for idx, f in enumerate(anchor_frames)}
     anchors = select_anchors(anchor_frames, min_step=15)
-
-    # Fallback 2: optional RTMPose wrist point prompts for any side missed by FAH
-    rtm_pts_selected = []  # list of (frame_idx, side, xy)
-    if "rtm_point_frames" in pz and len(pz["rtm_point_frames"]):
-        pt_frames = pz["rtm_point_frames"].astype(int)
-        pt_sides = pz["rtm_point_sides"].astype(int)
-        pt_xy = pz["rtm_point_xy"].astype(np.float32)
-        for s in (0, 1):
-            idxs = np.flatnonzero(pt_sides == s)
-            if not len(idxs):
-                continue
-            f_to_pt = {int(pt_frames[i]): pt_xy[i] for i in idxs}
-            sel_fs = select_anchors(sorted(f_to_pt.keys()), min_step=15)
-            for fp in sel_fs:
-                rtm_pts_selected.append((int(fp), int(s), f_to_pt[int(fp)]))
 
     has_prompts = bool(anchors or rtm_pts_selected)
 
@@ -505,7 +525,8 @@ def clip_masks_fasam(p, cd, wd):
         del st
         torch.cuda.empty_cache()
     shutil.rmtree(wd, ignore_errors=True)
-    return M, (Wc, Hc), anchors, pz["scores"][:n]
+    raw_boxes = pz_raw_boxes[:n] if pz_raw_boxes is not None else np.full((n, 2, 4), np.nan, np.float32)
+    return M, (Wc, Hc), anchors, pz_scores[:n], raw_boxes
 
 
 def main():
@@ -522,9 +543,13 @@ def main():
     if a.mode == "fasam":
         p = build_sam2_video_predictor(CFG, a.ckpt or settings.SAM2_BASE)
         for cd in a.clips:
-            M, (Wc, Hc), anchors, raw_scores = clip_masks_fasam(p, cd, cd / "frames_tmp")
+            M, (Wc, Hc), anchors, raw_scores, rb = clip_masks_fasam(p, cd, cd / "frames_tmp")
             seed = int(anchors[0]) if len(anchors) else 0
-            lf, sd = clean_fasam_masks(M, seed=seed)
+            n_m, _, Ht_m, Wt_m = M.shape
+            ref = np.full((n_m, 2, 4), np.nan, np.float32)
+            if n_m > 0 and Wc > 0 and Hc > 0 and len(rb) > 0:
+                ref[: len(rb)] = rb * np.array([Wt_m / Wc, Ht_m / Hc, Wt_m / Wc, Ht_m / Hc], np.float32)
+            lf, sd = clean_fasam_masks(M, seed=seed, ref_boxes=ref)
             sm_boxes, valid, guard = smooth_boxes_from_masks(M, (Wc, Hc))
             np.savez_compressed(
                 cd / "fah_boxes.npz",

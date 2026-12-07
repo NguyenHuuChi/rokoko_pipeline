@@ -4,9 +4,10 @@
 Drops bystander poses and erratic re-acquisitions based on first-person upper-body geometry and temporal tracking:
   1 torso   : upright person torso in frame (shoulders > hips by > 10% H) -> drops both wrists
   2 arm     : hanging bystander arm (elbow higher than wrist by > 0.35 * forearm length)
-  3 jump    : wrist jumped > 0.30 * W from last kept wrist of the same side (fixed threshold)
+  3 jump    : wrist jumped > 0.30 * W from the last kept wrist of the same side within REACQ_GAP frames
   4 forearm : forearm length outside [0.4, 2.5] * clip median forearm length
-  5 retake  : after > 10 lost frames, wrist re-accepted only in lower half or near left/right edge
+  5 retake  : side not seen yet or lost > REACQ_GAP frames: accepted only in lower half or near left/right edge,
+              and not collapsed onto the other actively tracked wrist
 
 Usage:
     python wearer_pose.py CLIP_DIR/rtm_body.npz [W] [H]
@@ -17,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 WHY_NAMES = {0: "", 1: "torso", 2: "arm", 3: "jump", 4: "forearm", 5: "retake"}
+REACQ_GAP = 10  # frames (1 s at 10 fps)
 
 
 def _in_frame(pt: np.ndarray, w: int, h: int) -> bool:
@@ -87,8 +89,8 @@ def filter_wearer_wrists(
         cur_el = [kp[f, 7 + s].astype(np.float32).copy() for s in (0, 1)]
         cur_ecf = [float(conf[f, 7 + s]) for s in (0, 1)]
 
-        # 2x2 L/R swap check against previous kept wrists
-        if cur_ok[0] and cur_ok[1] and last_xy[0] is not None and last_xy[1] is not None:
+        # 2x2 L/R swap check against recently kept wrists
+        if cur_ok[0] and cur_ok[1] and all(last_xy[s] is not None and f - last_f[s] <= REACQ_GAP for s in (0, 1)):
             d_keep = float(np.hypot(*(cur_wr[0] - last_xy[0])) + np.hypot(*(cur_wr[1] - last_xy[1])))
             d_swap = float(np.hypot(*(cur_wr[0] - last_xy[1])) + np.hypot(*(cur_wr[1] - last_xy[0])))
             if d_swap + 20.0 < d_keep and d_swap < 0.85 * d_keep:
@@ -103,24 +105,33 @@ def filter_wearer_wrists(
                         cur_ecf[0], cur_ecf[1] = cur_ecf[1], cur_ecf[0]
                 stats["swap"] += 1
 
+        dup_thr = 0.08 * float(w)
         for s in (0, 1):
             if not cur_ok[s]:
                 continue
-            if last_xy[s] is not None:
-                gap = f - last_f[s]
-                dist = float(np.hypot(*(cur_wr[s] - last_xy[s])))
+            if last_xy[s] is not None and f - last_f[s] <= REACQ_GAP:
+                # Tracked: wrist may not jump far from where it was just kept
+                if float(np.hypot(*(cur_wr[s] - last_xy[s]))) > max_jump:
+                    why[f, s] = 3
+                    stats["jump"] += 1
+                    continue
+            else:
+                # Not seen yet or lost > REACQ_GAP frames: accept only in wearer entry zone
+                # and not collapsed onto the other actively tracked wrist
                 in_entry = (
                     float(cur_wr[s][1]) >= 0.50 * float(h)
                     or float(cur_wr[s][0]) <= 0.12 * float(w)
                     or float(cur_wr[s][0]) >= 0.88 * float(w)
                 )
-                if gap > 10 and not in_entry:
+                other = 1 - s
+                on_other = (
+                    last_xy[other] is not None
+                    and f - last_f[other] <= REACQ_GAP
+                    and float(np.hypot(*(cur_wr[s] - last_xy[other]))) < dup_thr
+                )
+                if not in_entry or on_other:
                     why[f, s] = 5
                     stats["retake"] += 1
-                    continue
-                if dist > max_jump:
-                    why[f, s] = 3
-                    stats["jump"] += 1
                     continue
 
             if med_fa is not None and med_fa > 20.0 and cur_ecf[s] >= min_conf and np.isfinite(cur_el[s]).all():
@@ -139,6 +150,22 @@ def filter_wearer_wrists(
     return wr_out, cf_out, why, stats
 
 
+def _read_rtm(rtm_path: Path, n_frames: int | None = None) -> tuple[np.ndarray, np.ndarray, int]:
+    """Read rtm_body.npz into dense (n, 17, 2) kp and (n, 17) conf arrays."""
+    with np.load(rtm_path) as z:
+        fr = z["frame"].astype(int)
+        n = n_frames if n_frames is not None else (
+            int(z["n_frames"]) if "n_frames" in z else (int(fr.max()) + 1 if len(fr) else 0)
+        )
+        kp = np.full((max(n, 0), 17, 2), np.nan, np.float32)
+        cf = np.zeros((max(n, 0), 17), np.float32)
+        if n > 0 and len(fr):
+            k = (fr >= 0) & (fr < n)
+            kp[fr[k]] = z["kp"][k].astype(np.float32)
+            cf[fr[k]] = z["conf"][k].astype(np.float32)
+    return kp, cf, max(n, 0)
+
+
 def load_wearer_wrists(
     rtm_path: Path,
     n_frames: int,
@@ -148,14 +175,9 @@ def load_wearer_wrists(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Load rtm_body.npz and run wearer pose filtering -> (wr, wr_conf, why, stats)."""
     if not rtm_path.is_file() or n_frames <= 0:
-        return filter_wearer_wrists(np.zeros((max(n_frames, 0), 17, 2), np.float32), np.zeros((max(n_frames, 0), 17), np.float32), w, h, min_conf)
-    z = np.load(rtm_path)
-    fr = z["frame"].astype(int)
-    kp = np.full((n_frames, 17, 2), np.nan, np.float32)
-    cf = np.zeros((n_frames, 17), np.float32)
-    k = (fr >= 0) & (fr < n_frames)
-    kp[fr[k]] = z["kp"][k].astype(np.float32)
-    cf[fr[k]] = z["conf"][k].astype(np.float32)
+        n0 = max(n_frames, 0)
+        return filter_wearer_wrists(np.zeros((n0, 17, 2), np.float32), np.zeros((n0, 17), np.float32), w, h, min_conf)
+    kp, cf, _ = _read_rtm(rtm_path, n_frames=n_frames)
     return filter_wearer_wrists(kp, cf, w, h, min_conf=min_conf)
 
 
@@ -167,15 +189,9 @@ def main():
     ap.add_argument("--min-conf", type=float, default=0.3)
     a = ap.parse_args()
 
-    z = np.load(a.rtm_npz)
-    n = int(z["n_frames"]) if "n_frames" in z else (int(z["frame"].max()) + 1 if len(z["frame"]) else 0)
-    wr, wr_cf, why, st = load_wearer_wrists(a.rtm_npz, n, a.width, a.height, min_conf=a.min_conf)
-    raw_cf = np.zeros((n, 2), np.float32)
-    raw_xy = np.full((n, 2, 2), np.nan, np.float32)
-    fr = z["frame"].astype(int)
-    k = (fr >= 0) & (fr < n)
-    raw_xy[fr[k]] = z["kp"][k][:, 9:11]
-    raw_cf[fr[k]] = z["conf"][k][:, 9:11]
+    kp, cf, n = _read_rtm(a.rtm_npz)
+    wr, wr_cf, why, st = filter_wearer_wrists(kp, cf, a.width, a.height, min_conf=a.min_conf)
+    raw_xy, raw_cf = kp[:, 9:11], cf[:, 9:11]
 
     print("   f | L raw            conf drop    | R raw            conf drop")
     for f in range(n):

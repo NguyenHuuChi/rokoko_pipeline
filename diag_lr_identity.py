@@ -12,9 +12,13 @@ Then, for every jump of the SAM box, which path put the side there:
   C  no prompt of that side on the new hand                                                -> SAM re-acquired it by itself
 """
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from wearer_pose import WHY_NAMES  # noqa: E402
 
 
 def centre(b):
@@ -39,10 +43,20 @@ def main():
     s = 0 if a.side == "L" else 1
     cd = a.clip
 
-    pz, fz = np.load(cd / "fah_prompts.npz"), np.load(cd / "fah_boxes.npz")
-    raw, sam = pz["raw_boxes"], fz["boxes"]
-    n = len(sam)
-    Wt, Ht = (int(v) for v in pz["tracker_wh"])
+    with np.load(cd / "fah_prompts.npz") as pz, np.load(cd / "fah_boxes.npz") as fz:
+        raw, sam = pz["raw_boxes"].copy(), fz["boxes"].copy()
+        n = len(sam)
+        Wt, Ht = (int(v) for v in pz["tracker_wh"])
+        a_frames = pz["anchor_frames"].astype(int)
+        a_valid = pz["anchor_valid"].astype(bool) if len(a_frames) else np.zeros((0, 2), bool)
+        a_masks = pz["anchor_masks"].copy()
+        selected = set(int(f) for f in fz["anchors"]) if "anchors" in fz else set()
+        why = pz["rtm_wrist_why"][:, s].copy() if "rtm_wrist_why" in pz else np.zeros(n, np.uint8)
+        pts_raw = (
+            list(zip(pz["rtm_point_frames"], pz["rtm_point_sides"], pz["rtm_point_xy"]))
+            if "rtm_point_frames" in pz
+            else []
+        )
     Wc, Hc = 1920, 1440
     try:
         import cv2
@@ -59,29 +73,20 @@ def main():
     wc = np.zeros(n)
     face = np.zeros(n)
     if (cd / "rtm_body.npz").is_file():
-        z = np.load(cd / "rtm_body.npz")
-        fr = z["frame"].astype(int)
-        k = (fr >= 0) & (fr < n)
-        wr[fr[k]] = z["kp"][k][:, 9 + s]
-        wc[fr[k]] = z["conf"][k][:, 9 + s]
-        face[fr[k]] = z["conf"][k][:, 0:5].max(1)  # nose / eyes / ears: never the wearer's own
+        with np.load(cd / "rtm_body.npz") as z:
+            fr = z["frame"].astype(int)
+            k = (fr >= 0) & (fr < n)
+            wr[fr[k]] = z["kp"][k][:, 9 + s]
+            wc[fr[k]] = z["conf"][k][:, 9 + s]
+            face[fr[k]] = z["conf"][k][:, 0:5].max(1)  # nose / eyes / ears: never the wearer's own
 
     # anchor mask centre per anchor frame for this side (full-res px)
-    a_frames = pz["anchor_frames"].astype(int)
-    a_valid = pz["anchor_valid"].astype(bool) if len(a_frames) else np.zeros((0, 2), bool)
     a_ctr = {}
     for i, f in enumerate(a_frames):
-        if a_valid[i, s] and pz["anchor_masks"][i, s].any():
-            ys, xs = np.nonzero(pz["anchor_masks"][i, s])
+        if a_valid[i, s] and a_masks[i, s].any():
+            ys, xs = np.nonzero(a_masks[i, s])
             a_ctr[int(f)] = np.array([0.5 * (xs.min() + xs.max() + 1) * sx, 0.5 * (ys.min() + ys.max() + 1) * sy])
-    selected = set(int(f) for f in fz["anchors"]) if "anchors" in fz else set()
-    WHY = {0: "", 1: "torso", 2: "arm", 3: "jump", 4: "forearm", 5: "retake"}  # wearer_pose.py codes
-    why = pz["rtm_wrist_why"][:, s] if "rtm_wrist_why" in pz else np.zeros(n, np.uint8)
-    pts = {}
-    if "rtm_point_frames" in pz:
-        for f, sd, xy in zip(pz["rtm_point_frames"], pz["rtm_point_sides"], pz["rtm_point_xy"]):
-            if int(sd) == s:
-                pts[int(f)] = np.array([xy[0] * sx, xy[1] * sy])
+    pts = {int(f): np.array([xy[0] * sx, xy[1] * sy]) for f, sd, xy in pts_raw if int(sd) == s}
 
     f0 = max(0, a.f0 if a.f0 is not None else n - 40)
     f1 = min(n - 1, a.f1 if a.f1 is not None else n - 1)
@@ -106,7 +111,7 @@ def main():
                 anc = ("*" if f in selected else " ") + fmt_xy(a_ctr[f])
             elif f in pts:
                 anc = " pt" + fmt_xy(pts[f])
-            print(f"{f:4d} | {fmt_xy(wr[f])} {wc[f]:4.2f} {face[f]:4.2f} {WHY[int(why[f])]:7s} | {fmt_xy(centre(raw[f, s]))} | {anc:15s} | "
+            print(f"{f:4d} | {fmt_xy(wr[f])} {wc[f]:4.2f} {face[f]:4.2f} {WHY_NAMES[int(why[f])]:7s} | {fmt_xy(centre(raw[f, s]))} | {anc:15s} | "
                   f"{fmt_xy(c)} {'' if not np.isfinite(step) else f'{step:5.0f}'}{'  <- JUMP' if f in jumps else ''}")
         prev = c
 
@@ -129,7 +134,8 @@ def main():
             tag = "A  RTMPose's wrist for this side sat on that hand" + (
                 f" (face conf {face[fa]:.2f}: RTMPose was fitting another person)" if face[fa] >= 0.5 else "")
         elif not has_wr:
-            tag = "B  RTMPose had no wrist for this side (conf < 0.3), Hungarian gave the box for free"
+            reason = f"dropped by wearer_pose ({WHY_NAMES[int(why[fa])]})" if why[fa] != 0 else "conf < 0.3"
+            tag = f"B  RTMPose had no usable wrist for this side ({reason}), Hungarian gave the box for free"
         else:
             tag = "?  RTMPose wrist elsewhere; continuity with the side's last box (prev_box) carried it"
         print(f"jump at f={j}: {kind} at f={fa} puts {a.side} on the new hand -> {tag}")
