@@ -25,6 +25,7 @@ from scipy.signal import savgol_filter
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import settings  # noqa: E402
+from wearer_pose import load_wearer_wrists  # noqa: E402
 
 TW, TH = 640, 480  # SAM 2.1 tracker resolution (matching sam2_clipmask.py)
 
@@ -184,32 +185,40 @@ def load_detector(weights: Path, device: str, conf: float, iou: float, imgsz: in
     return _UltralyticsDetector(weights.resolve(), device=device, conf=conf, iou=iou, imgsz=imgsz)
 
 
-def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0):
-    """Assign frame detections to left (0) / right (1) tracks using cross-class overlap dedup, RTMPose wrist, IoU, and YOLO side."""
+def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0, frame_h=1440):
+    """Assign frame detections to left (0) / right (1) tracks with Hole-B evidence gate (wrist <= 350px, prev box, or bottom 12%)."""
     kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
     assigned = {}
+
+    def _pair_cost(b, side_i, s):
+        cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
+        has_wr = bool(np.isfinite(wr_f[s]).all())
+        d = float(np.hypot(cx - wr_f[s, 0], cy - wr_f[s, 1])) if has_wr else 0.0
+        pb = prev_box[s] if prev_age[s] <= 5 else None
+        iou = box_iou(b, pb) if pb is not None else 0.0
+        ev_wrist = has_wr and d <= 350.0
+        ev_prev = pb is not None and iou >= 0.05
+        ev_bottom = float(b[3]) >= 0.88 * float(frame_h)
+        if not (ev_wrist or ev_prev or ev_bottom):
+            return None
+        if has_wr and d > 350.0 and not ev_prev:
+            return None
+        return (
+            (w1 * (d / 100.0) if has_wr else 0.0)
+            + (w2 * (1.0 - iou) if pb is not None else 0.0)
+            + (w3 if side_i != s else 0.0)
+        )
+
     if len(kept) == 1:
         i = kept[0]
         b = boxes[i]
-        cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
         side_i = int(bool(is_right[i]))
         pb_opp = prev_box[1 - side_i] if prev_age[1 - side_i] <= 5 else None
-        # Single-hand prompt: trust YOLO's L/R class unless it clearly continues an active opposite-side track.
         cand_sides = (0, 1) if (pb_opp is not None and max(box_iou(b, pb_opp), box_iomin(b, pb_opp)) >= 0.30) else (side_i,)
         best_s, best_cost = None, 1e5
         for s in cand_sides:
-            has_wr = bool(np.isfinite(wr_f[s]).all())
-            d = float(np.hypot(cx - wr_f[s, 0], cy - wr_f[s, 1])) if has_wr else 0.0
-            pb = prev_box[s] if prev_age[s] <= 5 else None
-            iou = box_iou(b, pb) if pb is not None else 0.0
-            if len(cand_sides) == 2 and has_wr and d > 350.0 and iou < 0.05:
-                continue
-            c = (
-                (w1 * (d / 100.0) if has_wr else 0.0)
-                + (w2 * (1.0 - iou) if pb is not None else 0.0)
-                + (w3 if side_i != s else 0.0)
-            )
-            if c < best_cost:
+            c = _pair_cost(b, side_i, s)
+            if c is not None and c < best_cost:
                 best_cost, best_s = c, s
         if best_s is not None:
             assigned[int(best_s)] = (int(i), boxes[i].astype(np.float32), float(scores[i]))
@@ -219,20 +228,11 @@ def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2
         cost = np.full((len(kept), 2), 1e6, np.float64)
         for row, i in enumerate(kept):
             b = boxes[i]
-            cx, cy = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
             side_i = int(bool(is_right[i]))
             for s in (0, 1):
-                has_wr = bool(np.isfinite(wr_f[s]).all())
-                d = float(np.hypot(cx - wr_f[s, 0], cy - wr_f[s, 1])) if has_wr else 0.0
-                pb = prev_box[s] if prev_age[s] <= 5 else None
-                iou = box_iou(b, pb) if pb is not None else 0.0
-                if has_wr and d > 350.0 and iou < 0.05:
-                    continue
-                cost[row, s] = (
-                    (w1 * (d / 100.0) if has_wr else 0.0)
-                    + (w2 * (1.0 - iou) if pb is not None else 0.0)
-                    + (w3 if side_i != s else 0.0)
-                )
+                c = _pair_cost(b, side_i, s)
+                if c is not None:
+                    cost[row, s] = c
         ri, ci = linear_sum_assignment(cost)
         for row, s in zip(ri, ci):
             if cost[row, s] < 1e5:
@@ -322,7 +322,7 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
     cap.release()
     n = len(frames)
     Hc, Wc = (frames[0].shape[:2] if n > 0 else (TH, TW))
-    wr, wr_conf = load_rtm_wrists_with_conf(cd / "rtm_body.npz", n)
+    wr, wr_conf, rtm_wrist_why, wp_stats = load_wearer_wrists(cd / "rtm_body.npz", n, Wc, Hc)
 
     matched = np.full((n, 2, 4), np.nan, np.float32)
     scores_arr = np.full((n, 2), np.nan, np.float32)
@@ -336,7 +336,7 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
         boxes, scores, is_right = det(im)
         _, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
         rej_overlap += n_drop_ov
-        assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age)
+        assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age, frame_h=Hc)
         for s, (_, box_s, sc_s) in assigned.items():
             matched[f, s] = box_s
             scores_arr[f, s] = sc_s
@@ -444,6 +444,7 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
             rtm_point_sides=np.array(rtm_pt_sides, np.int32),
             rtm_point_xy=np.asarray(rtm_pt_xy, np.float32).reshape(-1, 2),
             rtm_point_conf=np.array(rtm_pt_conf, np.float32),
+            rtm_wrist_why=rtm_wrist_why,
             raw_boxes=matched,
             raw_valid=raw_valid,
             scores=scores_arr,
@@ -453,7 +454,8 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
         fb_str = (" | " + " ".join(fb_notes)) if fb_notes else ""
         print(
             f"[FAH M3b prompts] {cd.name}: {n}f in {dt:.1f}s | raw L={100 * raw_valid[:, 0].mean():.1f}% R={100 * raw_valid[:, 1].mean():.1f}% "
-            f"| clean anchors={len(anchor_frames)} | rejected overlap={rej_overlap} swapped={rej_swapped} rtm_on_other={rej_rtm_on_other}{fb_str}",
+            f"| clean anchors={len(anchor_frames)} | rejected overlap={rej_overlap} swapped={rej_swapped} rtm_on_other={rej_rtm_on_other} "
+            f"| wp_drop(torso={wp_stats['torso']},arm={wp_stats['arm']},jump={wp_stats['jump']},forearm={wp_stats['forearm']},retake={wp_stats['retake']},swap={wp_stats['swap']}){fb_str}",
             flush=True,
         )
 
