@@ -228,8 +228,17 @@ def select_anchors(apart_idx, min_step=15):
     return sorted(set(anchors))
 
 
-def resolve_lr_overlap(M, seed=0):
-    """Deduplicate SAM 2 L/R masks where one hand overlaps >= 50% of a connected component; modifies M in-place -> lost (n, 2)."""
+def _frac_in_box(pk_xy, box):
+    """Fraction of pixels (xs, ys) inside xyxy box; nan when the box is missing."""
+    if box is None or not np.isfinite(box).all():
+        return float("nan")
+    xs, ys = pk_xy
+    return float(((xs >= box[0]) & (xs < box[2]) & (ys >= box[1]) & (ys < box[3])).mean())
+
+
+def resolve_lr_overlap(M, seed=0, ref_boxes=None):
+    """Deduplicate SAM 2 L/R masks where one hand overlaps >= 50% of a connected component; modifies M in-place -> lost (n, 2).
+    Winner per overlap piece: adjacent-frame ownership, else YOLO box evidence (ref_boxes (n, 2, 4) tracker px), else area."""
     n, _, Ht, Wt = M.shape
     lost = np.zeros((n, 2), bool)
     if n == 0:
@@ -277,6 +286,16 @@ def resolve_lr_overlap(M, seed=0):
                         winner = 0
                     elif hR > 1.2 * hL:
                         winner = 1
+
+            if winner is None and ref_boxes is not None:
+                ys, xs = np.nonzero(pk)
+                fL = _frac_in_box((xs, ys), ref_boxes[f, 0])
+                fR = _frac_in_box((xs, ys), ref_boxes[f, 1])
+                # A side with a YOLO box that holds this piece beats a side with no box / a box that misses it
+                if np.isfinite(fL) and fL >= 0.5 and not (np.isfinite(fR) and fR >= 0.5):
+                    winner = 0
+                elif np.isfinite(fR) and fR >= 0.5 and not (np.isfinite(fL) and fL >= 0.5):
+                    winner = 1
 
             if winner is None:
                 if aL >= 1.2 * aR:
@@ -345,7 +364,7 @@ def drop_stray_pieces(m, ref=None):
 def clean_fasam_masks(M, seed=0, ref_boxes=None):
     """Clean L/R duplicate overlap and stray pieces on M (n, 2, H, W) in-place -> (lr_fixed, stray_dropped).
     ref_boxes: (n, 2, 4) YOLO boxes per side in tracker px (nan where none), see drop_stray_pieces."""
-    lf = resolve_lr_overlap(M, seed=seed)
+    lf = resolve_lr_overlap(M, seed=seed, ref_boxes=ref_boxes)
     n = len(M)
     sd = np.zeros((n, 2), bool)
     for f in range(n):

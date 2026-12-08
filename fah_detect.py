@@ -64,15 +64,29 @@ def box_iomin(a, b):
     return inter / mn if mn > 1e-6 else 0.0
 
 
-def _dedup_overlapping(boxes, scores, iomin_thr=0.70):
-    """Suppress lower-scoring detections overlapped >= iomin_thr by a higher-scoring box."""
+def _dedup_overlapping(boxes, scores, iomin_thr=0.70, is_right=None, wr_f=None):
+    """Suppress lower-scoring detections overlapped >= iomin_thr by a higher-scoring box.
+    With is_right + wr_f (2, 2) RTMPose wrists: keep a nested box of the OTHER class when it is not a near-duplicate
+    (IoU < 0.5) and its own side's wrist is within 350 px of its center (hand tucked under the other forearm)."""
     m = len(boxes)
     if m <= 1:
         return list(range(m)), 0
     order = sorted(range(m), key=lambda i: -float(scores[i]))
+
+    def _occluded_other_hand(i, k):
+        if is_right is None or wr_f is None or bool(is_right[i]) == bool(is_right[k]):
+            return False
+        if box_iou(boxes[i], boxes[k]) >= 0.5:
+            return False
+        w = wr_f[int(bool(is_right[i]))]
+        if not np.isfinite(w).all():
+            return False
+        b = boxes[i]
+        return float(np.hypot(0.5 * (b[0] + b[2]) - w[0], 0.5 * (b[1] + b[3]) - w[1])) <= 350.0
+
     kept = []
     for i in order:
-        if any(box_iomin(boxes[i], boxes[k]) >= iomin_thr for k in kept):
+        if any(box_iomin(boxes[i], boxes[k]) >= iomin_thr and not _occluded_other_hand(i, k) for k in kept):
             continue
         kept.append(i)
     kept.sort()
@@ -155,9 +169,10 @@ def load_detector(weights: Path, device: str, conf: float, iou: float, imgsz: in
 
 
 def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2=1.5, w3=1.0, frame_h=1440, kept=None):
-    """Assign frame detections to left (0) / right (1) tracks with Hole-B evidence gate (wrist <= 350px, prev box, or bottom 12%)."""
+    """Assign frame detections to left (0) / right (1) tracks with Hole-B evidence gate
+    (wrist <= 350px, prev box, or - when the side has no wrist - box bottom in the lower 40% of the frame)."""
     if kept is None:
-        kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
+        kept, _ = _dedup_overlapping(boxes, scores, iomin_thr=0.70, is_right=is_right, wr_f=wr_f)
     assigned = {}
 
     def _pair_cost(b, side_i, s):
@@ -168,7 +183,8 @@ def match_lr_frame(boxes, scores, is_right, wr_f, prev_box, prev_age, w1=1.0, w2
         iou = box_iou(b, pb) if pb is not None else 0.0
         ev_wrist = has_wr and d <= 350.0
         ev_prev = pb is not None and iou >= 0.05
-        ev_bottom = float(b[3]) >= 0.88 * float(frame_h)
+        # Only boxes floating entirely in the upper 60% (opposite worker's zone) lack evidence without a wrist.
+        ev_bottom = float(b[3]) >= 0.60 * float(frame_h)
         if not (ev_prev or ev_wrist or (not has_wr and ev_bottom)):
             return None
         return (
@@ -302,7 +318,7 @@ def process_clip(det, cd: Path, mode: str, min_anchor_conf: float = 0.45, rtm_fa
 
     for f, im in enumerate(frames):
         boxes, scores, is_right = det(im)
-        kept, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70)
+        kept, n_drop_ov = _dedup_overlapping(boxes, scores, iomin_thr=0.70, is_right=is_right, wr_f=wr[f])
         rej_overlap += n_drop_ov
         assigned = match_lr_frame(boxes, scores, is_right, wr[f], prev_box, prev_age, frame_h=Hc, kept=kept)
         for s, (_, box_s, sc_s) in assigned.items():

@@ -6,8 +6,7 @@ Drops bystander poses and erratic re-acquisitions based on first-person upper-bo
   2 arm     : hanging bystander arm (elbow higher than wrist by > 0.35 * forearm length)
   3 jump    : wrist jumped > 0.30 * W from the last kept wrist of the same side within REACQ_GAP frames
   4 forearm : forearm length outside [0.4, 2.5] * clip median forearm length
-  5 retake  : side not seen yet or lost > REACQ_GAP frames: accepted only in lower half or near left/right edge,
-              and not collapsed onto the other actively tracked wrist
+  5 retake  : side not seen yet or lost > REACQ_GAP frames: accepted only in lower half or near left/right edge
 
 Usage:
     python wearer_pose.py CLIP_DIR/rtm_body.npz [W] [H]
@@ -105,7 +104,6 @@ def filter_wearer_wrists(
                         cur_ecf[0], cur_ecf[1] = cur_ecf[1], cur_ecf[0]
                 stats["swap"] += 1
 
-        dup_thr = 0.08 * float(w)
         for s in (0, 1):
             if not cur_ok[s]:
                 continue
@@ -116,20 +114,14 @@ def filter_wearer_wrists(
                     stats["jump"] += 1
                     continue
             else:
-                # Not seen yet or lost > REACQ_GAP frames: accept only in wearer entry zone
-                # and not collapsed onto the other actively tracked wrist
+                # Not seen yet or lost > REACQ_GAP frames: accept only in wearer entry zone.
+                # (No "collapsed onto other wrist" check: the wearer's two hands often work < 0.08 W apart.)
                 in_entry = (
                     float(cur_wr[s][1]) >= 0.50 * float(h)
                     or float(cur_wr[s][0]) <= 0.12 * float(w)
                     or float(cur_wr[s][0]) >= 0.88 * float(w)
                 )
-                other = 1 - s
-                on_other = (
-                    last_xy[other] is not None
-                    and f - last_f[other] <= REACQ_GAP
-                    and float(np.hypot(*(cur_wr[s] - last_xy[other]))) < dup_thr
-                )
-                if not in_entry or on_other:
+                if not in_entry:
                     why[f, s] = 5
                     stats["retake"] += 1
                     continue

@@ -76,7 +76,6 @@ def cut_kitting_clips(
     force: bool = False,
 ) -> list[Path]:
     """Stream-decode video at target fps and write <= max_frames clip_* directories."""
-    video = _find_video(session_dir)
     sd = session_dir.parent if session_dir.is_file() else session_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     man_path = out_dir / "manifest.json"
@@ -88,6 +87,7 @@ def cut_kitting_clips(
                 print(f"[kitting_clips] reusing {len(existing)} existing {fps:g}fps clips in {out_dir}")
                 return existing
 
+    video = _find_video(session_dir)
     ffprobe_bin = _resolve_ffprobe(ffmpeg_bin)
     w, h = _probe_video(ffprobe_bin, video)
     frame_bytes = w * h * 3
