@@ -10,8 +10,10 @@ Modes:
   hand5  original main behavior: fine-tuned SAM 2.1 base+ prompted from hands.npz + RTMPose (WEARER/HAND 2-pass)
 """
 import argparse
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -554,6 +556,9 @@ def main():
     ap.add_argument("--mode", choices=["fasam", "hand5"], default="fasam")
     ap.add_argument("--ckpt", default=None)
     ap.add_argument("--name", default="masks", help="output CLIP_DIR/<name>.npz (keep masks.npz when comparing models)")
+    ap.add_argument("--max-cond-frames", type=int, default=int(os.environ.get("SAM2_MAX_COND", 6)),
+                    help="fasam: each frame cross-attends only to the N temporally closest anchor (conditioning) frames "
+                         "instead of all 20-40 anchors of a clip (SAM2 max_cond_frames_in_attn; -1 = all, as before)")
     a = ap.parse_args()
     major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
     amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
@@ -561,8 +566,12 @@ def main():
     torch.autocast("cuda", dtype=amp_dtype).__enter__()
     if a.mode == "fasam":
         p = build_sam2_video_predictor(CFG, a.ckpt or settings.SAM2_BASE)
+        p.max_cond_frames_in_attn = a.max_cond_frames if a.max_cond_frames < 0 else max(2, a.max_cond_frames)
+        print(f"[SAM2] max_cond_frames_in_attn={p.max_cond_frames_in_attn}", flush=True)
         for cd in a.clips:
+            t_clip = time.perf_counter()
             M, (Wc, Hc), anchors, raw_scores, rb = clip_masks_fasam(p, cd, cd / "frames_tmp")
+            t_clip = time.perf_counter() - t_clip
             seed = int(anchors[0]) if len(anchors) else 0
             n_m, _, Ht_m, Wt_m = M.shape
             ref = np.full((n_m, 2, 4), np.nan, np.float32)
@@ -590,7 +599,8 @@ def main():
             print(
                 cd.name,
                 f"[M3b fasam] anchors={len(anchors)} | L={100 * valid[:, 0].mean():.1f}% R={100 * valid[:, 1].mean():.1f}% "
-                f"| L/R fixed={int(lf.any(1).sum())} stray dropped={int(sd.any(1).sum())} box guard={int(guard.any(1).sum())}",
+                f"| L/R fixed={int(lf.any(1).sum())} stray dropped={int(sd.any(1).sum())} box guard={int(guard.any(1).sum())} "
+                f"| sam {t_clip:.1f}s",
                 flush=True,
             )
     else:
